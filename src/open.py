@@ -38,7 +38,7 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     CHIMERAX_NGFF_DISPLAY_BITS=16): half the memory and half the bytes to the GPU, so twice
     as many time points stay resident. The camera starts at the lab's home view (the one napari
     opens with; see homeview.py) unless homeview=false or CHIMERAX_NGFF_HOME_VIEW=0. A channel alignment saved
-    beside the store by chanalign (see alignment.py) moves the channels it lists, unless align=false or
+    beside the store by opym (see alignment.py) moves the channels it lists, unless align=false or
     CHIMERAX_NGFF_ALIGN=0.
     """
     from chimerax.core.errors import UserError
@@ -56,7 +56,7 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     try:
         image = open_image(path, series=series)
         from . import alignment
-        align_note = alignment.apply_to_image(image, path, alignment.enabled(align))
+        align_note = alignment.safe_apply_to_image(image, path, alignment.enabled(align))
         grids, warnings = image_grids(image, levels=levels_mode(), projection=projection_mode(),
                                       gpu_colormap=gpu_colormap(), bits=bits or display_bits())
     except (NGFFError, ZarrError) as e:
