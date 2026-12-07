@@ -17,7 +17,7 @@ this step is needed on every deploy. ChimeraX's own pip cannot build opym from t
 fails with `Cannot import 'hatchling.build'`), so build a wheel of the pinned commit outside ChimeraX and install the wheel:
 
 ```
-git clone https://github.com/bscott711/opym && git -C opym checkout b9189d2419c47f0736b188307f4a76f08002cd65
+git clone https://github.com/bscott711/opym && git -C opym checkout 11a7adb00876bc5344cadcf027fb5302671333d7
 uv build --wheel -o dist-opym opym
 chimerax -m pip install --no-deps --no-index --force-reinstall dist-opym/opym-*.whl
 ```
@@ -74,13 +74,14 @@ What you get:
 - **Initial image levels** are a straight line from the background (10th percentile,
   black) to the maximum (full brightness), computed once per channel from the first time
   point at the coarsest level and shared by all time points.
-- **Channel alignment**: a `<name>.align.json` saved by
-  [channelaligner](https://github.com/bscott711/channelaligner) in the store's own folder (else the private copy channelaligner saves under
-  `~/.local/share/chanalign/alignments/` when that folder is not writable, used only if it was made for this store) moves
-  the channels it lists: each channel's volume origin is shifted by its (z, y, x) micrometres, the store is not touched, and the log says
-  so. `open x.ome.zarr format ngff align false` (or `CHIMERAX_NGFF_ALIGN=0`) shows the data unshifted. A file made for a
-  differently shaped store, or of another version, is ignored with a log line. `src/alignment.py`; the contract is in
-  argus-desktop's `CONTRACT.md`.
+- **Channel alignment**: a `<name>.align.json` saved by opym (`opym-register`, the aligner widget) in the store's own folder
+  (else the private copy saved under `~/.local/share/chanalign/alignments/` when that folder is not writable, used only if it was
+  made for this store) moves the channels it lists: each channel's volume origin is shifted by its (z, y, x) micrometres, the
+  store is not touched, and the log says so. `open x.ome.zarr format ngff align false` (or `CHIMERAX_NGFF_ALIGN=0`) shows the
+  data unshifted. A file made for a differently shaped store, or of another version, is ignored with a log line; so is an opym
+  too old to have `opym.align`, and the store then opens unaligned. Finding and checking the file is `opym.align.sidecar`
+  (opym's light base, numpy only); `src/alignment.py` keeps the ChimeraX mapping (units, xyz order). The contract is in
+  argus-desktop's `CONTRACT.md` and opym's `opym.testing.align`.
 - **Rendering defaults**: a maximum-intensity projection, coloured on the GPU (the 16-bit
   data is uploaded as it is and mapped through a colour table, not coloured plane by
   plane on the CPU). `volume #1 maximumIntensityProjection false` gives ChimeraX's
@@ -192,7 +193,7 @@ Known limitation: ChimeraX sessions save NGFF volumes but cannot restore them ye
 ```
 # portable tests (no ChimeraX); zarr-python is only a test-time fixture writer;
 # OPYM is the pinned requirement from pyproject.toml; ome-types is what opym's store writer (golden store test) needs
-OPYM="opym @ git+https://github.com/bscott711/opym@b9189d2419c47f0736b188307f4a76f08002cd65"
+OPYM="opym @ git+https://github.com/bscott711/opym@11a7adb00876bc5344cadcf027fb5302671333d7"
 uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM" --with 'zarr>=3' pytest tests/portable
 uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM" --with 'zarr<3' --with 'numcodecs<0.16' --with ome-types pytest tests/portable
 
