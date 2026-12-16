@@ -24,6 +24,8 @@ import numpy as np
 from opym.display import CHANNEL_COLORS, color_rgb, normalize_color
 from opym.store import LAYOUT_KEY
 
+from . import storage
+from .storage import StorageError
 from .store import ZarrArray, ZarrError, cast_fill, node_info, read_attributes
 
 
@@ -263,17 +265,25 @@ def chimerax_value_type(dtype):
 
 
 def open_image(path, series=None):
-    """Image for the OME-Zarr store (or plain zarr array) at a local path."""
-    root = os.path.abspath(os.path.expanduser(path.rstrip("/") or "/"))
-    try:
-        is_dir = stat.S_ISDIR(os.stat(root).st_mode)
-    except PermissionError:
-        raise NGFFError(f"{path}: permission denied: you cannot read {root} "
-                        "(is it in someone else's folder?)") from None
-    except OSError:
-        raise NGFFError(f"{path}: no such folder (only local OME-Zarr stores can be opened)") from None
-    if not is_dir:
-        raise NGFFError(f"{path}: not a folder; an OME-Zarr store is a folder")
+    """Image for the OME-Zarr store (or plain zarr array) at a local path or s3:// URL."""
+    path = os.fspath(path)
+    if storage.is_url(path):
+        try:
+            root = storage.normalize(path)
+        except StorageError as e:
+            raise NGFFError(str(e)) from None
+    else:
+        root = os.path.abspath(os.path.expanduser(path.rstrip("/") or "/"))
+        try:
+            is_dir = stat.S_ISDIR(os.stat(root).st_mode)
+        except PermissionError:
+            raise NGFFError(f"{path}: permission denied: you cannot read {root} "
+                            "(is it in someone else's folder?)") from None
+        except OSError:
+            raise NGFFError(f"{path}: no such folder (give an OME-Zarr folder or an s3:// "
+                            "URL)") from None
+        if not is_dir:
+            raise NGFFError(f"{path}: not a folder; an OME-Zarr store is a folder")
     try:
         fmt, kind, _ = node_info(root)
         if kind is None:
@@ -296,7 +306,7 @@ def open_image(path, series=None):
                             "(HCS is not supported in this version)")
         raise NGFFError(f"{root}: no OME-NGFF image here (no multiscales, "
                         f"{LAYOUT_KEY} or array)")
-    except ZarrError as e:
+    except (ZarrError, StorageError) as e:
         raise NGFFError(str(e)) from None
 
 
@@ -311,7 +321,7 @@ def ngff_attributes(path):
 
 def bioformats2raw_series(root):
     """Series group names of a bioformats2raw store: OME/ "series", else ["0"]."""
-    names = ngff_attributes(os.path.join(root, "OME")).get("series")
+    names = ngff_attributes(storage.join(root, "OME")).get("series")
     if isinstance(names, list) and names:
         return [str(n) for n in names]
     return ["0"]
@@ -319,8 +329,11 @@ def bioformats2raw_series(root):
 
 def _series_image(root, attrs, series):
     rel = series.strip("/")
-    gpath = os.path.join(root, *rel.split("/"))
-    _, kind, _ = node_info(gpath) if os.path.isdir(gpath) else (None, None, None)
+    gpath = storage.join(root, *rel.split("/"))
+    if storage.is_url(gpath) or os.path.isdir(gpath):
+        _, kind, _ = node_info(gpath)
+    else:
+        kind = None
     if kind != "group":
         if LAYOUT_KEY in attrs:
             avail = ", ".join(bioformats2raw_series(root))
@@ -337,13 +350,13 @@ def _bare_array_image(root):
     one = [1.0] * arr.ndim
     level = Level("", arr, one, [0.0] * arr.ndim, False)
     channels = _channels({}, _channel_count(axes, arr.shape), [])
-    return Image(root, os.path.basename(root), None, None, axes, [level], channels,
+    return Image(root, storage.basename(root), None, None, axes, [level], channels,
                  ["plain zarr array without OME-NGFF metadata: axes "
                   f"{''.join(a[0] for a in axes)}, voxel size 1"])
 
 
 def _image_from_group(root, group_rel, series):
-    gpath = os.path.join(root, *group_rel.split("/")) if group_rel else root
+    gpath = storage.join(root, *group_rel.split("/")) if group_rel else root
     attrs = ngff_attributes(gpath)
     ms_list = attrs.get("multiscales")
     if not ms_list:
@@ -362,10 +375,10 @@ def _image_from_group(root, group_rel, series):
     arrays = []
     for ds in datasets:
         rel = posixpath.join(group_rel, ds["path"]) if group_rel else ds["path"]
-        apath = os.path.join(root, *rel.split("/"))
+        apath = storage.join(root, *rel.split("/"))
         try:
             arrays.append((rel, ZarrArray(apath)))
-        except (ZarrError, OSError, KeyError) as e:
+        except (ZarrError, StorageError, OSError, KeyError) as e:
             raise NGFFError(f"{root}: level {rel!r}: {e}") from None
     ndim = arrays[0][1].ndim
     for rel, a in arrays:
@@ -381,7 +394,7 @@ def _image_from_group(root, group_rel, series):
                                                 f"{gpath} level {rel!r}")
         levels.append(Level(rel, arr, scale, translation, bool(transforms or ms_transforms)))
 
-    name = ms.get("name") or os.path.basename(root)
+    name = ms.get("name") or storage.basename(root)
     channels = _channels(attrs, _channel_count(axes, arrays[0][1].shape), warnings)
     return Image(root, name, version, series, axes, levels, channels, warnings)
 
