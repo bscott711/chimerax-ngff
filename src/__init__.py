@@ -8,6 +8,22 @@ class _NGFFBundleAPI(BundleAPI):
 
     @staticmethod
     def run_provider(session, name, mgr, **kw):
+        if name == "s3":  # the fetch provider: the lower-cased database name of s3://...
+            from chimerax.open_command import FetcherInfo
+
+            class NGFFS3FetcherInfo(FetcherInfo):
+                def fetch(self, session, ident, format_name, ignore_cache, **kw):
+                    # ident is "//bucket/key" for s3://bucket/key (ChimeraX splits at the first
+                    # colon); errors stay UserError, as ChimeraX rewraps IOError as "Cannot open".
+                    from .open import open_ngff
+                    return open_ngff(session, "s3:" + ident, None, **kw)
+
+                @property
+                def fetch_args(self):
+                    return {}  # the format's open_args (series, bits, ...) are merged in
+
+            return NGFFS3FetcherInfo()
+
         from chimerax.open_command import OpenerInfo
 
         class NGFFOpenerInfo(OpenerInfo):

@@ -8,8 +8,8 @@
 <h3>Opening OME-Zarr (OME-NGFF) images</h3>
 
 <p>
-The ChimeraX-NGFF bundle opens local OME-Zarr stores (folders named <code>*.zarr</code>,
-usually <code>*.ome.zarr</code>) as volume data:
+The ChimeraX-NGFF bundle opens OME-Zarr stores, local (folders named <code>*.zarr</code>,
+usually <code>*.ome.zarr</code>) or on S3, as volume data:
 </p>
 <pre>open <i>path</i>/image.ome.zarr</pre>
 <p>
@@ -20,12 +20,46 @@ dragging the folder onto the ChimeraX window work as well. The format name is
 that does not end in <code>.zarr</code> or that ends in <code>/</code>.
 </p>
 
-<p>Option:</p>
+<p>Options:</p>
 <ul>
 <li><code>series</code> <i>name</i> &ndash; open this series group of a bioformats2raw
 store (for example <code>series 1</code>) instead of the image the store describes at
 its root.</li>
+<li><code>bits</code> <i>8 or 16</i>, <code>homeview</code> <i>true/false</i> and
+<code>align</code> <i>true/false</i> &ndash; see the README.</li>
 </ul>
+
+<h3>Opening from S3</h3>
+<pre>open s3://<i>bucket</i>/<i>path</i>/cell.ome.zarr</pre>
+<p>
+reads a store from an S3 bucket, with the same options as a folder (no <code>format</code> is
+needed). Reads only. Credentials come from the environment
+(<code>AWS_ACCESS_KEY_ID</code> and <code>AWS_SECRET_ACCESS_KEY</code>) or from a mode-600
+<code>~/.aws/credentials</code> file (profile <code>AWS_PROFILE</code>); start ChimeraX from a
+shell that has them. The endpoint is <code>https://endor.sdstate.edu:9000</code> unless
+<code>AWS_ENDPOINT_URL</code> says otherwise; <code>CHIMERAX_NGFF_S3_CONNECTIONS</code>,
+<code>CHIMERAX_NGFF_S3_TIMEOUT</code> and <code>CHIMERAX_NGFF_S3_CA_BUNDLE</code> tune the
+connection. An error names the S3 location and the HTTP status (for example &ldquo;access
+refused, check credentials&rdquo;), never a secret. The channel alignment file is not read for
+S3 stores, and a saved session records the URL, never a credential.
+</p>
+<p>
+An S3 store is also copied, in the background while you look at it, to the lab&rsquo;s shared
+scratch cache (<code>/mmfs1/scratch/jacks.local/microscopy/ngff-cache</code>, on by default;
+everyone on Argus or Endor sees all of it): what the viewer needs comes first, the rest of the
+store is copied at full speed (<code>NGFF_CACHE_FILL_CONNECTIONS</code>), and the next look, by
+you or anyone else, reads from scratch. Several windows and users can fill the same store at
+once. A filled mirror is a plain local zarr store. If the folder is missing or unreadable the
+log says so once and the store is read straight from S3; if it is readable but not writable by
+you it is used read-only (nothing is written or filled). <code>NGFF_CACHE_DIR</code> names
+another folder, which must be dedicated to the cache (empty, or already an ngff cache folder: a
+folder that holds anything else is not used, the log says why), and an empty value turns the
+cache off. Folders are made with mode 2770 and files
+0660 so the group can share them. Whole stores are removed least recently used first above
+<code>NGFF_CACHE_MAX_GB</code> (2000) or after <code>NGFF_CACHE_MAX_DAYS</code> (14) unused, never
+one used in the last 30 minutes; book-keeping lives in <code>.ngff-cache/</code> inside the
+folder, and nothing secret is stored.
+</p>
 
 <p>
 Time points become a volume series (play them with the slider or the
@@ -60,8 +94,9 @@ ramp.
 
 <p>
 Supported: zarr v2 and v3 (including sharding), OME-NGFF 0.1 to 0.5, bioformats2raw
-layouts, and plain zarr arrays. Not supported in this version: remote stores (http,
-s3), labels, HCS plates, and restoring these volumes from ChimeraX sessions.
+layouts, and plain zarr arrays, in local folders and on S3. Not supported in this version:
+other remote stores (http), labels, HCS plates, and restoring these volumes from ChimeraX
+sessions.
 </p>
 
 <p>Project page: <a href="https://github.com/bscott711/chimerax-ngff">github.com/bscott711/chimerax-ngff</a></p>

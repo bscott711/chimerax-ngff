@@ -1,6 +1,7 @@
 # ChimeraX-NGFF
 
-Open OME-Zarr (OME-NGFF) images in [UCSF ChimeraX](https://www.cgl.ucsf.edu/chimerax/).
+Open OME-Zarr (OME-NGFF) images, from a local folder or from an S3 bucket, in
+[UCSF ChimeraX](https://www.cgl.ucsf.edu/chimerax/).
 
 The bundle is pure Python. It reads zarr with the numpy and imagecodecs that ChimeraX
 already ships, and imports its display contracts from [opym](https://github.com/bscott711/opym)
@@ -47,6 +48,7 @@ From source: `chimerax --nogui --exit --cmd "devel install /path/to/chimerax-ngf
 open /data/cell.ome.zarr
 open /data/cell.ome.zarr format ngff          # force this reader
 open /data/plate.zarr series 1                # a series group of a bioformats2raw store
+open s3://bucket/path/cell.ome.zarr           # a store on S3 (see "Opening from S3" below)
 ```
 
 File ▸ Open Folder... (format "OME-Zarr (OME-NGFF) image") and dragging the folder onto
@@ -87,6 +89,80 @@ What you get:
   plane on the CPU). `volume #1 maximumIntensityProjection false` gives ChimeraX's
   blended image back for one volume; `CHIMERAX_NGFF_PROJECTION=blend` does it for every
   store.
+
+### Opening from S3
+
+```
+open s3://bucket/path/cell.ome.zarr
+open s3://bucket/path/cell.ome.zarr format ngff series 1 bits 16 homeview false align false
+```
+
+`s3:` is a ChimeraX fetch database provided by this bundle, so `format ngff` is not needed (the other
+options are the same as for a folder). Everything after `s3://` is read as `bucket/key`; the store
+is read with ranged requests (only the chunks a view needs), decoded exactly as a local one, and
+shown, prefetched and played like it. Reads only: nothing is written or deleted on S3.
+
+- **Credentials** come from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
+  `AWS_SESSION_TOKEN` if you have one) or else from the shared credentials file
+  `~/.aws/credentials` (profile `AWS_PROFILE`, default `default`; `AWS_SHARED_CREDENTIALS_FILE`
+  names another file). The file must be mode 600 (`chmod 600 ~/.aws/credentials`); one that other users can read is
+  refused. Credentials are never written to the log, to a session, to the mirror or to a file by this bundle. Start ChimeraX from a shell
+  that has them (a desktop launcher does not see variables you set in a terminal).
+- **Endpoint and region**: `https://endor.sdstate.edu:9000` by default; `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`
+  or `endpoint_url` in `~/.aws/config` override it (in that order). Requests are path-style
+  (`https://host:port/bucket/key`). The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else `us-east-1`.
+- **Settings**: `CHIMERAX_NGFF_S3_CONNECTIONS` (connections kept open, default 16; 8 to 16 read fastest on Endor),
+  `CHIMERAX_NGFF_S3_TIMEOUT` (socket timeout in seconds, default 20) and `CHIMERAX_NGFF_S3_CA_BUNDLE` (a CA file to verify
+  the server's certificate with, for a server whose certificate your system does not know).
+- **Errors** are ChimeraX errors (`UserError`) whose text names `s3://bucket/key`, the endpoint host, the HTTP status
+  and the S3 error code, never a header or a secret. For example `access refused, check credentials (HTTP 403
+  SignatureDoesNotMatch; endpoint endor.sdstate.edu:9000)`, `no S3 credentials: looked for AWS_ACCESS_KEY_ID and
+  AWS_SECRET_ACCESS_KEY in the environment and for ~/.aws/credentials (not found)`, or a missing key or bucket.
+  A read that fails while you are looking at the image is logged once and tried again a few seconds later.
+- **Channel alignment** (the `.align.json` of opym) is read from local folders only; over S3 the open logs one line saying
+  so and shows the channels unshifted.
+- **Sessions** store the `s3://` URL (never a credential). As for local stores, restoring the volumes from a session is not
+  possible yet (see Known limitation).
+- **Speed**: an S3 store you look at is also copied to the lab's shared scratch cache in the background, and every later
+  look (by you or anyone else on Argus or Endor) reads from there: see "Shared cache" below.
+
+### Shared cache (S3 stores)
+
+One cache for the whole lab, on by default: an S3 store you open is copied to
+`/mmfs1/scratch/jacks.local/microscopy/ngff-cache` while you look at it, and everyone on Argus or Endor sees all of it.
+Every object read is kept on disk and a background fill copies the rest of the store at full speed, so the second look
+(yours or anyone's, in any later session) reads from scratch. Nothing to set. `NGFF_CACHE_DIR` names another folder (it is
+made, with mode 2770, if it does not exist); set to an empty value it turns the cache off. The folder must be dedicated to
+the cache: empty, or already an ngff cache (it holds `.ngff-cache/`). The cache deletes old data in what it wrote, so a
+folder that holds anything else is not used (the open logs why) and nothing in it is touched.
+
+- **Who can use it**: the folder is shared by the group `sg.microscopy@jacks.local`. Every folder the bundle makes has mode
+  2770 and every file 0660, set explicitly (your umask does not matter), so the whole group can read, write and clean up.
+  Several ChimeraX windows, users and machines can fill the same store at once: a file is written under a unique temp name
+  and renamed into place, nobody waits for anybody, and two that fetch the same object waste one download and corrupt nothing.
+- **When it cannot be used**, the open logs one line and the store is read straight from S3, as without a cache: the folder
+  does not exist or is not readable by you (off, the line says why); or it is readable but not writable by you (read-only:
+  what is already there is used, other reads go to S3 and nothing is written, no fill). The bundle never falls back to
+  another place (not `/dev/shm`, not your home folder).
+- What you need first always comes first: the viewer's own reads never wait behind the fill (and never wait for the disk:
+  a small pool of writer threads writes the files), and the fill is ordered by what is on screen (the shown level and time
+  point), then the time points ahead of it, then the other levels, coarsest first; it follows you as you step or play. The
+  fill starts within about a second of the open: the store is listed one array at a time in parallel and each page of keys
+  goes straight into the queue. The fill uses every connection the viewer is not using (`NGFF_CACHE_FILL_CONNECTIONS`,
+  default 32, are shared out that way), so playing does not stall the copy.
+- The log says when the mirror starts (the cache folder, objects and bytes) and when it is complete (MB/s). A failure of the
+  mirror (a full disk, a write error) is logged once and never stops the viewing: reads go on straight from S3.
+- Layout: `<cache>/<host>_<port>/<bucket>/<key>`, every object byte for byte as on S3, so a filled
+  `.../cell.ome.zarr` folder is a plain local zarr store (`open` it like any folder). Book-keeping (what the last listing said, a
+  last-used stamp) lives in `<cache>/.ngff-cache/`, outside every store folder. Nothing secret is stored there or
+  in the file names. A file is checked against the size and ETag S3 reports (MD5 when the ETag is one) before it is committed.
+- The store is listed on every open (a warm store starts from the saved listing at once), and an object that changed or
+  vanished on S3 is fetched again. A cached file that another process removed under you is simply fetched again.
+- Disposal, for the whole shared folder, whenever a mirror starts (at most every 10 minutes) and when a fill that fetched
+  something ends: `NGFF_CACHE_MAX_GB` (default 2000) and `NGFF_CACHE_MAX_DAYS` (default 14). Whole stores go, least recently
+  used first, by the time stamp of the store's `used` marker (touched at open and every couple of minutes while it is open;
+  never the access time). A store used in the last 30 minutes is never removed, nor one open in this ChimeraX; temp files
+  go when more than an hour old. The mirror is closed (its fill stops) when you close the model or quit ChimeraX.
 
 ### Making a store from TIFF stacks
 
@@ -172,13 +248,21 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_HOME_VIEW` | `1` (default): start at the three-quarter home view; `0`: ChimeraX's own look down z. `open x.zarr homeview false` does it for one open |
 | `CHIMERAX_NGFF_PREFETCH_GB` | memory for time points read ahead; default 75 % of the memory available (re-read as you step, so it follows other programs) but at most 16 GB per window (Argus is shared), never leaving less than 48 GB available; `0` turns prefetch off |
 | `CHIMERAX_NGFF_PREFETCH_THREADS` | decode threads for prefetch, default 32 |
+| `CHIMERAX_NGFF_S3_CONNECTIONS` | S3 connections kept open, default 16 |
+| `CHIMERAX_NGFF_S3_TIMEOUT` | S3 socket timeout in seconds, default 20 |
+| `CHIMERAX_NGFF_S3_CA_BUNDLE` | CA file used to verify the S3 server's certificate |
+| `NGFF_CACHE_DIR` | the shared scratch cache of S3 stores; default `/mmfs1/scratch/jacks.local/microscopy/ngff-cache`; another folder (dedicated: empty or already a cache) is made if missing; empty: no cache |
+| `NGFF_CACHE_FILL_CONNECTIONS` | connections the background fill may use (those the viewer is not using), default 32 |
+| `NGFF_CACHE_WRITERS` | threads that write fetched objects to the cache, default 16 |
+| `NGFF_CACHE_MAX_GB` | most the whole shared cache may hold, default 2000 |
+| `NGFF_CACHE_MAX_DAYS` | a mirrored store not used for this many days is removed, default 14 |
 | `CHIMERAX_NGFF_GPU_GB` | cap on video memory for textures of time points not shown; default 8 GB per window (one window drew a whole 100-time-point series, 50 GB, onto a GPU that also drives every DCV desktop), and 24 GB always stay free for other programs; `0` turns drawing ahead and the bound off |
 
 ## Supported
 
 | | supported | not supported |
 |---|---|---|
-| storage | local folders | http(s), s3 and other remote stores; zip stores |
+| storage | local folders; S3 (`s3://bucket/key`, read only) | http(s) and other remote stores; zip stores |
 | zarr v2 | `.zarray`, `.`/`/` separators, C/F order, null/blosc/zstd/zlib/gzip/lz4/bz2/lzma | filters (refused with the filter's name) |
 | zarr v3 | `zarr.json`, default/v2 chunk keys, transpose, bytes (either endian), blosc, zstd, gzip, crc32c (not verified), sharding (index at start or end) | nested sharding, storage transformers, extension data types |
 | OME-NGFF | 0.1 to 0.5, axes as dicts or strings or absent, scale and translation (per dataset and per multiscale), bioformats2raw layouts, plain zarr arrays | labels, HCS plates and wells, transforms stored in files |
@@ -186,7 +270,7 @@ Settings (environment variables):
 | data types | (u)int8/16/32, float32/64 as is; float16, (u)int64 as float32; bool as uint8 | complex |
 
 Known limitation: ChimeraX sessions save NGFF volumes but cannot restore them yet
-("Unknown map file format ngff").
+("Unknown map file format ngff"). For an S3 store a session records the `s3://` URL once per volume.
 
 ## Development
 
@@ -200,12 +284,22 @@ uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM"
 # optional: bit-exact reads of the lab's real stores (paths in the test file)
 NGFF_REAL_STORES=1 uv run --no-project --with pytest --with numpy --with imagecodecs --with 'zarr>=3' pytest tests/portable/test_real_stores.py
 
+# S3 without a server: the portable tests run the client, the store and the mirror against a local
+# stand-in S3 server (tests/portable/s3standin.py), so they need no network and no credentials.
+# Opt-in check against the real Endor bucket (reads only; credentials loaded inline, never echoed):
+AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY="$(cat <your credentials file>)" NGFF_S3_LIVE=1 \
+  uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM" --with 'zarr>=3' \
+  pytest tests/portable/test_s3_live.py -s
+
 # inside ChimeraX, with the bundle installed
 NGFF_SMOKE_FLAT=<2-channel store> NGFF_SMOKE_LAYOUT3=<layout-3 store> \
   chimerax --nogui --exit --script tests/chimerax/smoke.py
 ```
 
-`tests/chimerax/` also has `prefetch_check.py` (no display), `timing.py`, `render.py`,
+`tests/chimerax/` also has `prefetch_check.py` (no display; `NGFF_PREFETCH_STORE` can be an `s3://` URL), `timing.py`
+(`NGFF_TIMING_STORE=s3://bucket/key.ome.zarr` times an S3 store, through the cache unless `NGFF_CACHE_DIR=` is empty; its
+`TIMING fullres_read` line reads the whole level-0 volume of channel 0 at the last time point, cold in the process, and
+gives seconds and decoded MB/s), `render.py`,
 `gui_open.py`, `lighting.py` and `bench.py` (these need a display). `lighting.py` cycles every lighting mode
 (default, simple, soft, full, gentle, flat, shadows, multishadow) with a mesh and the volume shown and fails on any
 GL error; on the DCV desktop `run_gui.sh` sets `DCV_GL_USE_SAMPLE_QUERIES=0` like the Argus launchers (without it

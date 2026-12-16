@@ -3,7 +3,14 @@
 Run (nogui measures the data path; with a display, `wait 1` also renders each frame):
   NGFF_TIMING_STORE=<store> [NGFF_TIMING_FRAMES=20] [NGFF_TIMING_START=1]
   [NGFF_TIMING_STEP=1|2|4] [NGFF_TIMING_NO_DEFER=1] \\
+  [NGFF_TIMING_FULLRES=1] [NGFF_TIMING_FULLRES_T=<time point>] \\
   chimerax [--nogui] --exit --script tests/chimerax/timing.py
+
+NGFF_TIMING_STORE is a folder or an s3://bucket/key.ome.zarr URL (credentials from the
+environment; with NGFF_CACHE_DIR set the store is mirrored to scratch as it is read).
+After the frame steps, TIMING fullres_read reads the whole level-0 volume of channel 0 at one
+time point (NGFF_TIMING_FULLRES_T, default the last one, not read at open; NGFF_TIMING_FULLRES=0
+skips it): seconds, and decoded MB/s (the array's nbytes over the seconds).
 
 NGFF_TIMING_START picks the first frame stepped to (frames not read before are cold),
 and NGFF_TIMING_STEP sets the display step before stepping (1 reads level 0, 2 level 1).
@@ -25,6 +32,7 @@ from chimerax.map_series.play import Play_Series
 store = os.environ["NGFF_TIMING_STORE"]
 nframes = int(os.environ.get("NGFF_TIMING_FRAMES", "20"))
 start = int(os.environ.get("NGFF_TIMING_START", "1"))
+fullres = os.environ.get("NGFF_TIMING_FULLRES", "1") != "0"
 step = os.environ.get("NGFF_TIMING_STEP")
 gui = session.ui.is_gui
 
@@ -105,3 +113,18 @@ if steps:
           f"max {max(steps):.3f}, first {steps[0]:.3f}")
     report(f"TIMING frame_step_reads {len(reads) - reads_open} region reads for {len(steps)} "
           f"frames x {len(series)} channel(s)")
+
+if fullres:
+    # The whole level-0 volume of one channel at a time point nothing has read yet, straight
+    # through the bundle's read path (as the grids do), cold in this process.
+    nt = len(series[0].maps)
+    t_full = int(os.environ.get("NGFF_TIMING_FULLRES_T", nt - 1))
+    grid = series[0].maps[t_full].data.available_subsamplings[(1, 1, 1)]
+    image = grid.image
+    size = image.level_size(0)
+    t3 = time.perf_counter()
+    block = image.read_block(0, t_full, 0, (0, 0, 0), size, (1, 1, 1))
+    secs = time.perf_counter() - t3
+    report(f"TIMING fullres_read t={t_full} c=0 level 0 {size[0]} x {size[1]} x {size[2]} "
+           f"{block.dtype}: {secs:.3f} s, {block.nbytes / 1e6:.0f} MB decoded, "
+           f"{block.nbytes / 1e6 / secs:.0f} MB/s")

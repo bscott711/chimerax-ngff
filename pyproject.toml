@@ -4,8 +4,8 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-NGFF"
-version = "0.5.3"
-description = "Open OME-Zarr (OME-NGFF) images in ChimeraX, using only ChimeraX's own numpy and imagecodecs"
+version = "0.6.0"
+description = "Open OME-Zarr (OME-NGFF) images, local or on S3, in ChimeraX, using only ChimeraX's own numpy and imagecodecs"
 license = { text = "MIT" }
 authors = [{ name = "bscott711" }]
 readme = "README.md"
@@ -42,7 +42,11 @@ allow-directory = true
 default-for = [".zarr"]
 synopsis = "OME-Zarr (OME-NGFF) image"
 reference-url = "https://ngff.openmicroscopy.org/"
-open = { want-path = true, check-path = false }
+# The list adds a fetcher: `open s3://bucket/key.ome.zarr` (ChimeraX passes ident="//bucket/key").
+open = [
+    { want-path = true, check-path = false },
+    { type = "fetch", name = "s3", is-default = true, synopsis = "OME-Zarr on S3 (s3://bucket/key.ome.zarr)", example-ids = "//bucket/cell.ome.zarr" },
+]
 
 [tool.ruff]
 line-length = 100

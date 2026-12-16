@@ -1,6 +1,8 @@
 """open command entry point for OME-Zarr stores."""
 
 import os
+import threading
+import time
 
 # Initial image levels: "auto" keeps ChimeraX's histogram-based levels, "omero" uses
 # each channel's OMERO window as a linear ramp from start (dark) to end (full).
@@ -32,19 +34,24 @@ def display_bits():
 
 
 def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, align=None):
-    """Open a local OME-Zarr store as volumes; returns (models, status message).
+    """Open an OME-Zarr store (a local folder or an s3:// URL) as volumes; returns (models,
+    status message).
 
     Unsigned 16-bit data is shown as 8-bit (value >> a per-channel shift) unless bits=16 (or
     CHIMERAX_NGFF_DISPLAY_BITS=16): half the memory and half the bytes to the GPU, so twice
     as many time points stay resident. The camera starts at the lab's home view (the one napari
     opens with; see homeview.py) unless homeview=false or CHIMERAX_NGFF_HOME_VIEW=0. A channel alignment saved
     beside the store by opym (see alignment.py) moves the channels it lists, unless align=false or
-    CHIMERAX_NGFF_ALIGN=0.
+    CHIMERAX_NGFF_ALIGN=0 (local stores only: over S3 the sidecar is not read). An S3 store is
+    also mirrored to the lab's shared scratch cache in the background when that is usable
+    (see cache.py; one log line says why when it is not).
     """
     from chimerax.core.errors import UserError
 
+    from . import storage
     from .grid import image_grids, show_full_region
     from .ngff import NGFFError, open_image
+    from .storage import StorageError
     from .store import ZarrError, no_hugepage_stalls
 
     no_hugepage_stalls()
@@ -52,17 +59,22 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     install_direct_upload()
     if bits not in (None, 8, 16):
         raise UserError(f"bits must be 8 or 16, not {bits}")
-    path = path.rstrip("/") or "/"
+    remote = storage.is_url(path)
     try:
+        path = storage.normalize(path) if remote else (path.rstrip("/") or "/")
         image = open_image(path, series=series)
         from . import alignment
-        align_note = alignment.safe_apply_to_image(image, path, alignment.enabled(align))
+        if remote:  # opym reads the sidecar from a local folder only
+            align_note = ("channel alignment sidecar is not read for S3 stores"
+                          if alignment.enabled(align) else None)
+        else:
+            align_note = alignment.safe_apply_to_image(image, path, alignment.enabled(align))
         grids, warnings = image_grids(image, levels=levels_mode(), projection=projection_mode(),
                                       gpu_colormap=gpu_colormap(), bits=bits or display_bits())
-    except (NGFFError, ZarrError) as e:
+    except (NGFFError, ZarrError, StorageError) as e:
         raise UserError(str(e)) from None
 
-    name = (file_name or "").rstrip("/") or os.path.basename(path)
+    name = (file_name or "").rstrip("/") or storage.basename(path)
     for w in warnings:
         session.logger.warning(f"{name}: {w}")
     if align_note:
@@ -77,8 +89,147 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     if home.enabled(homeview):
         home.schedule(session, models)
     from .prefetch import start
-    start(session, models)
+    mirror = _start_mirror(session, path, image, models, name) if remote else None
+    start(session, models, on_view=mirror.planner.set_view if mirror else None)
     return models, describe(image, name)
+
+
+def cache_note(status):
+    """The one log line about the shared cache when it cannot be used fully (None when it can)."""
+    if status.mode == "off":
+        return f"scratch cache is off ({status.reason}); reading straight from S3"
+    if status.mode == "ro":
+        return (f"scratch cache is read-only for you ({status.reason}): data already in it is "
+                "used, nothing is written or filled")
+    return None
+
+
+def _start_mirror(session, url, image, models, name):
+    """Mirror an S3 store to the shared scratch cache in the background; None when the cache is
+    off or read-only (one log line says why).
+
+    The planner is told which level and time point are shown (the prefetcher calls set_view when
+    they change), so the fill fetches what the viewer needs next first. A failure here never
+    stops the open: it is logged once and the store is read straight from S3.
+    """
+    from . import cache
+
+    status = cache.cache_status()
+    note = cache_note(status)
+    if note is not None:
+        session.logger.info(f"{name}: {note}")
+        return None
+    from . import fill
+    from .prefetch import shown_view
+
+    try:
+        level, t = shown_view(models)
+        planner = fill.NGFFPlanner(image, level=level, t=t)
+        mirror = cache.start_mirror(url, None, planner)
+    except Exception as e:
+        session.logger.warning(f"{name}: scratch mirror not started: {type(e).__name__}: {e}")
+        return None
+    if mirror is None:
+        return None
+    _MirrorWatch(session, mirror, models, name)
+    return mirror
+
+
+class _MirrorWatch:
+    """Logs the mirror's start and end, and stops it when its models are closed or ChimeraX quits.
+
+    The log lines come from a small thread that waits on the mirror (nothing is polled per frame);
+    ChimeraX objects are only touched on the main thread (session.ui.thread_safe).
+    """
+
+    def __init__(self, session, mirror, models, name):
+        self.session = session
+        self.mirror = mirror
+        self.models = list(models)
+        self.name = name
+        triggers = session.triggers
+        self._handlers = [triggers.add_handler("remove models", self._on_models_closed)]
+        try:
+            self._handlers.append(triggers.add_handler("app quit", lambda *_: self.stop()))
+        except Exception:
+            pass
+        threading.Thread(target=self._wait, name="ngff-mirror-log", daemon=True).start()
+
+    def _log(self, level, text):
+        log = getattr(self.session.logger, level)
+        try:
+            self.session.ui.thread_safe(log, text)
+        except Exception:
+            pass
+
+    def _wait(self):
+        mirror, name = self.mirror, self.name
+        try:
+            mirror.wait_listed()
+            deadline = time.monotonic() + 10.0  # the totals are set just after the listing
+            while (not mirror.done and mirror.progress().objects_total == 0
+                   and time.monotonic() < deadline):
+                time.sleep(0.02)
+            if mirror.error is not None:
+                self._log("warning", f"{name}: scratch mirror failed, reading straight from S3: "
+                                     f"{_short(mirror.error)}")
+                return
+            if mirror.done and mirror.state == "stopped":
+                return
+            p0 = mirror.progress()
+            where = mirror.store.cache_root
+            self._log("info", f"{name}: mirroring to {where}: {p0.objects_total} objects, "
+                              f"{p0.bytes_total / 1e9:.2f} GB ({mirror.initial_objects} "
+                              "already there)")
+            mirror.wait()
+            if mirror.state == "stopped":
+                return
+            seconds = max(mirror.seconds, 1e-3)
+            p1 = mirror.progress()
+            if mirror.error is not None:
+                self._log("warning", f"{name}: scratch mirror failed, reading straight from S3: "
+                                     f"{_short(mirror.error)}")
+                return
+            fetched = mirror.fetched_bytes
+            text = (f"{name}: mirror complete, {p1.objects_done} of {p1.objects_total} objects, "
+                    f"{fetched / 1e9:.2f} GB fetched in {seconds:.1f} s "
+                    f"({fetched / 1e6 / seconds:.0f} MB/s)")
+            if fetched == 0 and not mirror.failed:
+                text = (f"{name}: mirror up to date, all {p1.objects_total} objects "
+                        f"({p1.bytes_total / 1e9:.2f} GB) are on scratch")
+            if mirror.failed:
+                self._log("warning", f"{text}; {mirror.failed} objects could not be fetched "
+                                     f"(last error: {mirror.last_error})")
+            else:
+                self._log("info", text)
+            if mirror.store.write_errors:
+                self._log("warning", f"{name}: {mirror.store.write_errors} objects could not be "
+                                     f"written to {where} (disk full or no permission?); they "
+                                     "are read from S3 each time")
+        except Exception as e:  # never raise into the log loop
+            self._log("warning", f"{name}: scratch mirror log stopped: {_short(e)}")
+
+    def _on_models_closed(self, trigger, closed):
+        gone = set(closed)
+        if any(m in gone for m in self.models):
+            self.stop(block=False)  # closing a model must not wait for the fill threads
+
+    def stop(self, block=True):
+        triggers = self.session.triggers
+        for h in self._handlers:
+            try:
+                triggers.remove_handler(h)
+            except Exception:
+                pass
+        self._handlers = []
+        if block:
+            self.mirror.stop()
+        else:  # the threads are joined (up to 2 s) off the main thread
+            threading.Thread(target=self.mirror.stop, name="ngff-mirror-stop", daemon=True).start()
+
+
+def _short(e):
+    return f"{type(e).__name__}: {e}"
 
 
 class _deferred_volume_updates:
