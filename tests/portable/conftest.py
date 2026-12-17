@@ -49,6 +49,8 @@ def isolated(monkeypatch, tmp_path):
         "CHIMERAX_NGFF_S3_CA_BUNDLE",
         "NGFF_CACHE_DIR",
         "NGFF_CACHE_FILL_CONNECTIONS",
+        "NGFF_CACHE_FILL_PROCS",
+        "NGFF_CACHE_DEFER_MB",
         "NGFF_CACHE_MAX_GB",
         "NGFF_CACHE_MAX_DAYS",
     ):
@@ -87,3 +89,11 @@ def cdir(tmp_path, monkeypatch):
     monkeypatch.setenv("NGFF_CACHE_DIR", str(path))
     monkeypatch.setenv("NGFF_CACHE_FILL_CONNECTIONS", "8")
     return path
+
+
+@pytest.fixture(params=["child", "inproc"])
+def engine(request, monkeypatch):
+    """Which fill engine a test runs on: the child processes (the default) or the in-process
+    engine (NGFF_CACHE_FILL_PROCS=0, which is also the fallback when a child cannot start)."""
+    monkeypatch.setenv("NGFF_CACHE_FILL_PROCS", "2" if request.param == "child" else "0")
+    return request.param

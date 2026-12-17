@@ -276,6 +276,50 @@ def test_bad_secret_mentions_credentials(server):
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize("ending", ["\r", "\n", "\r\n", " \r\n"])
+@pytest.mark.parametrize("which", ["token", "access key", "both"])
+def test_a_credential_with_a_line_ending_never_reaches_an_error_text(server, which, ending):
+    """http.client rejects a header value with CR or LF and quotes it in its ValueError: the
+    session token and the access key (in the Authorization header) are header values."""
+    token = TOKEN + ending if which in ("token", "both") else TOKEN
+    access = "TESTACCESSKEY" + ending if which in ("access key", "both") else "TESTACCESSKEY"
+    bad = S3Client(server.endpoint, Credentials(access, SECRET, token), timeout=5)
+    t0 = time.monotonic()
+    err = fails(bad.get, BUCKET, "plain.txt")  # a StorageError, nothing quoted from the headers
+    for text in (str(err), repr(err)):
+        assert TOKEN not in text and "TESTACCESSKEY" not in text and "AWS4-HMAC" not in text
+        assert "TESTSESSION" not in text
+    assert "s3://bkt/plain.txt" in str(err)
+    assert time.monotonic() - t0 < 1  # not retried
+    assert server.requests == []  # nothing was sent
+    fails(bad.head, BUCKET, "plain.txt")
+    fails(bad.get_range, BUCKET, "plain.txt", 0, 4)
+    fails(bad.list, BUCKET, "")
+    assert server.requests == []
+
+
+def test_credentials_from_the_environment_and_the_file_lose_line_endings(tmp_path, server):
+    env = {
+        "AWS_ACCESS_KEY_ID": "idA\r\n",
+        "AWS_SECRET_ACCESS_KEY": SECRET + "\n",
+        "AWS_SESSION_TOKEN": " " + TOKEN + "\r\n",
+    }
+    c = s3.load_credentials(env, home=str(tmp_path))
+    assert (c.access_key, c.secret_key, c.session_token) == ("idA", SECRET, TOKEN)
+    path = tmp_path / "creds"
+    path.write_bytes(
+        f"[default]\r\naws_access_key_id = {'TESTACCESSKEY'}\r\n"
+        f"aws_secret_access_key = {SECRET}\r\naws_session_token = {TOKEN}\r\n".encode()
+    )
+    path.chmod(0o600)
+    c = s3.load_credentials({"AWS_SHARED_CREDENTIALS_FILE": str(path)}, home=str(tmp_path))
+    assert (c.access_key, c.secret_key, c.session_token) == ("TESTACCESSKEY", SECRET, TOKEN)
+    assert "\r" not in c.access_key + c.secret_key + c.session_token
+    # a whitespace-only token is no token
+    env = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b", "AWS_SESSION_TOKEN": " \r\n"}
+    assert s3.load_credentials(env, home=str(tmp_path)).session_token is None
+
+
 def test_unknown_access_key_mentions_credentials(server):
     err = fails(S3Client(server.endpoint, Credentials("NOPE", SECRET)).get, BUCKET, "plain.txt")
     assert "credentials" in str(err) and "InvalidAccessKeyId" in str(err)

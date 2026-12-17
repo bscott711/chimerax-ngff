@@ -159,7 +159,7 @@ def test_the_fill_stays_held_back_for_the_hold_off_after_the_last_read_then_resu
 def test_the_fill_completes_while_a_foreground_read_is_always_in_progress(mirror_store):
     st, key = mirror_store
     st._fg_active = 1000  # as if the viewer never stopped reading
-    m = cache.start_mirror(st, key, None, connections=8)
+    m = cache.start_mirror(st, key, None, connections=8, procs=0)  # in-process: FILL_BUSY_CAP
     try:
         assert m.wait(30), m.progress()  # a gate with no new request while busy never finished
         assert m.state == "done" and m.failed == 0

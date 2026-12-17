@@ -144,12 +144,34 @@ folder that holds anything else is not used (the open logs why) and nothing in i
   does not exist or is not readable by you (off, the line says why); or it is readable but not writable by you (read-only:
   what is already there is used, other reads go to S3 and nothing is written, no fill). The bundle never falls back to
   another place (not `/dev/shm`, not your home folder).
-- What you need first always comes first: the viewer's own reads never wait behind the fill (and never wait for the disk:
-  a small pool of writer threads writes the files), and the fill is ordered by what is on screen (the shown level and time
+- What you need first always comes first: the viewer's own reads never wait behind the fill, and never wait for the disk
+  or for a checksum: a read that misses the cache fetches the object, checks its length (Content-Length, and the listed
+  size) and hands the bytes straight to the viewer. The MD5 against the ETag and the file write happen later, in a small
+  pool of writer threads that starts work only when the viewer has been idle for 50 ms (a read in progress or waiting
+  keeps it off). A body that fails the MD5 is not written and the next read fetches it again, so a bad copy never reaches
+  the cache. The bytes waiting for the writers are bounded (`NGFF_CACHE_DEFER_MB`, default 512): a read that would
+  overflow the buffer is shown all the same and its file is simply not written now; the fill copies it later. The fill is ordered by what is on screen (the shown level and time
   point), then the time points ahead of it, then the other levels, coarsest first; it follows you as you step or play. The
   fill starts within about a second of the open: the store is listed one array at a time in parallel and each page of keys
-  goes straight into the queue. The fill uses every connection the viewer is not using (`NGFF_CACHE_FILL_CONNECTIONS`,
-  default 32, are shared out that way), so playing does not stall the copy.
+  goes straight into the queue. On a cold open the time point on screen is listed first (when the chunk keys have `/` as
+  separator and time is the first axis, so that time point is a folder of its own), so the fill starts on what you are
+  looking at; an object the viewer is fetching itself is not fetched twice (the fill looks again after the viewer has
+  written it).
+- **The fill runs in child processes**, not in ChimeraX: `NGFF_CACHE_FILL_PROCS` (default 2) Python processes
+  (`fillworker.py`, standard library only) list the store and fetch, check the MD5 and write the files, sharing
+  `NGFF_CACHE_FILL_CONNECTIONS` connections (default 32). A fill inside the viewer's process made a cold read of a whole time
+  point twice as slow (the two share one interpreter lock and its cores), and one Python process cannot receive faster than
+  about 560 MB/s; in children the viewer reads as fast as with no fill, and the fill runs about 480-500 MB/s from Endor into
+  the scratch cache, bounded by the scratch's per-file write cost (the same files written with no network at all take the
+  same time), not by the network or Endor. ChimeraX keeps the order (what is on screen first, then ahead of the playhead) and
+  hands each child a few objects at a time. The children do the per-object work, so ChimeraX does almost none while you
+  read: a child checks every key it lists (`safe_key`), places it in its planner group with the rule ChimeraX sends once
+  at the start (`fill.NGFFPlanner.group_rule`, applied by `fillworker.make_grouper`) and sends the keys of a page in
+  batches (`B` lines), and it reports objects done in batches too (`E` lines, 128 objects or 50 ms), which ChimeraX takes
+  with one call each. The credentials go to a child on its standard input only (not in its arguments or
+  environment, which has no `AWS_*` name), and a child ends by itself when ChimeraX does. When no child can start (no Python
+  next to ChimeraX's, no hello in 5 s, a child that exits) or `NGFF_CACHE_FILL_PROCS=0`, the fill runs inside ChimeraX with
+  `NGFF_CACHE_FILL_CONNECTIONS` threads, at whatever speed that gets, and the log says so once.
 - The log says when the mirror starts (the cache folder, objects and bytes) and when it is complete (MB/s). A failure of the
   mirror (a full disk, a write error) is logged once and never stops the viewing: reads go on straight from S3.
 - Layout: `<cache>/<host>_<port>/<bucket>/<key>`, every object byte for byte as on S3, so a filled
@@ -158,11 +180,18 @@ folder that holds anything else is not used (the open logs why) and nothing in i
   in the file names. A file is checked against the size and ETag S3 reports (MD5 when the ETag is one) before it is committed.
 - The store is listed on every open (a warm store starts from the saved listing at once), and an object that changed or
   vanished on S3 is fetched again. A cached file that another process removed under you is simply fetched again.
-- Disposal, for the whole shared folder, whenever a mirror starts (at most every 10 minutes) and when a fill that fetched
+- Disposal, for the whole shared folder, whenever a mirror starts (at most every 10 minutes, and not before 10 times the
+  last sweep's duration has passed: the duration is kept in the shared book-keeping, `.ngff-cache/evicted`, written
+  atomically with mode 0660 by whoever ran the sweep) and when a fill that fetched
   something ends: `NGFF_CACHE_MAX_GB` (default 2000) and `NGFF_CACHE_MAX_DAYS` (default 14). Whole stores go, least recently
   used first, by the time stamp of the store's `used` marker (touched at open and every couple of minutes while it is open;
   never the access time). A store used in the last 30 minutes is never removed, nor one open in this ChimeraX; temp files
-  go when more than an hour old. The mirror is closed (its fill stops) when you close the model or quit ChimeraX.
+  go when more than an hour old. The cap counts what the files really take on disk (`st_blocks` * 512), not their apparent
+  size. A sweep walks the whole shared folder, one `lstat` per file (measured on the scratch: 7-13 minutes and about 80 CPU-seconds
+  for 1.4 million files, the size of a full 2 TB cache), in a child process of its own (`fillworker.py evict`, nice 10, told
+  which stores ChimeraX has open, also those opened while it walks; it stops when ChimeraX does), so the walk's CPU is not
+  ChimeraX's; with no Python next to ChimeraX's, or `NGFF_CACHE_FILL_PROCS=0`, it runs on a thread. Opening, reading and
+  playing never wait for it. The mirror is closed (its fill stops) when you close the model or quit ChimeraX.
 
 ### Making a store from TIFF stacks
 
@@ -252,8 +281,10 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_S3_TIMEOUT` | S3 socket timeout in seconds, default 20 |
 | `CHIMERAX_NGFF_S3_CA_BUNDLE` | CA file used to verify the S3 server's certificate |
 | `NGFF_CACHE_DIR` | the shared scratch cache of S3 stores; default `/mmfs1/scratch/jacks.local/microscopy/ngff-cache`; another folder (dedicated: empty or already a cache) is made if missing; empty: no cache |
-| `NGFF_CACHE_FILL_CONNECTIONS` | connections the background fill may use (those the viewer is not using), default 32 |
+| `NGFF_CACHE_FILL_CONNECTIONS` | connections the background fill may use, shared between its processes, default 32 |
+| `NGFF_CACHE_FILL_PROCS` | child processes the fill (and the listing) runs in, default 2; `0` runs it inside ChimeraX. The fill reaches about 480-500 MB/s, bounded by the scratch's per-file write cost |
 | `NGFF_CACHE_WRITERS` | threads that write fetched objects to the cache, default 16 |
+| `NGFF_CACHE_DEFER_MB` | most megabytes of the viewer's own reads that may wait to be checked and written (they are written when the viewer is idle), default 512; a read that would overflow it is not written (the fill copies it later) |
 | `NGFF_CACHE_MAX_GB` | most the whole shared cache may hold, default 2000 |
 | `NGFF_CACHE_MAX_DAYS` | a mirrored store not used for this many days is removed, default 14 |
 | `CHIMERAX_NGFF_GPU_GB` | cap on video memory for textures of time points not shown; default 8 GB per window (one window drew a whole 100-time-point series, 50 GB, onto a GPU that also drives every DCV desktop), and 24 GB always stay free for other programs; `0` turns drawing ahead and the bound off |

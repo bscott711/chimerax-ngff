@@ -30,6 +30,7 @@ from cxngff.storage import S3Store, StorageError
 from helpers import group_v2, raw_v2
 from test_cache import (
     IMG,
+    dir_bytes,
     fill_store,
     make_image,
     mdir,
@@ -143,7 +144,7 @@ def test_two_processes_fill_the_same_store_into_one_folder(bucket, server, cdir,
 
 
 @pytest.mark.parametrize("mask", [0o077, 0o022])
-def test_files_are_0660_and_folders_2770_whatever_the_umask(bucket, server, cdir, mask):
+def test_files_are_0660_and_folders_2770_whatever_the_umask(bucket, server, cdir, mask, engine):
     make_image(bucket)
     old = os.umask(mask)
     try:
@@ -202,12 +203,15 @@ def test_a_reader_gets_the_right_bytes_while_the_store_is_evicted_under_it(bucke
     keys = source_keys(bucket, "a.zarr/")
     want = {k: (bucket / k).read_bytes() for k in keys}
     stop = threading.Event()
+    swept = threading.Event()  # set once a sweep has removed the store (its report says so)
     errors = []
     reads = [0]
 
     def reader():
         try:
-            for _round in range(25):
+            for round_ in range(25):
+                if round_ == 3:  # the first rounds race the sweeps; the rest start after one has
+                    assert swept.wait(30), "no sweep removed the store"  # removed it: real GETs
                 for k in keys:
                     got = st.read(k)
                     reads[0] += 1
@@ -225,7 +229,9 @@ def test_a_reader_gets_the_right_bytes_while_the_store_is_evicted_under_it(bucke
     t.start()
     far = time.time() + 60 * 86400
     while not stop.is_set() and time.perf_counter() - t0 < 60:
-        cache.evict(str(cdir), limit_bytes=0, limit_days=1, now=far)  # another process's sweep
+        report = cache.evict(str(cdir), limit_bytes=0, limit_days=1, now=far)  # another process
+        if report["stores"]:
+            swept.set()
         time.sleep(0.002)
     t.join(30)
     assert not t.is_alive() and errors == [] and reads[0] == 25 * len(keys)
@@ -235,7 +241,7 @@ def test_a_reader_gets_the_right_bytes_while_the_store_is_evicted_under_it(bucke
 
 def test_a_store_used_in_the_last_30_minutes_is_not_evicted(bucket, server, cdir):
     fill_store(bucket, server, "a.zarr")
-    sizes = sum(len(v) for v in tree(mdir(cdir, server) / "a.zarr").values())
+    sizes = dir_bytes(mdir(cdir, server) / "a.zarr")
     stamp(cdir, server, "a.zarr", 0)  # marker: now
     report = cache.evict(str(cdir), limit_bytes=0, limit_days=0.0)
     assert report["stores"] == [] and report["bytes_left"] == sizes
@@ -248,6 +254,59 @@ def test_a_store_used_in_the_last_30_minutes_is_not_evicted(bucket, server, cdir
     os.utime(os.path.join(book, "used"), (t, t))
     report = cache.evict(str(cdir), limit_bytes=0, limit_days=0.0)
     assert len(report["stores"]) == 1 and not (mdir(cdir, server) / "a.zarr").exists()
+
+
+def test_the_cap_and_the_report_count_real_disk_usage_not_apparent_size(bucket, server, cdir):
+    fill_store(bucket, server, "a.zarr")
+    stamp(cdir, server, "a.zarr", 3)
+    key = next(k for k in source_keys(bucket, "a.zarr/0/") if "/.z" not in k)
+    path = mdir(cdir, server) / key
+    with open(path, "r+b") as f:
+        f.truncate(200 * 10**6)  # a hole: 200 MB apparent size, no blocks of its own
+    if cache.usage(os.lstat(path)) > 10**6:
+        pytest.skip("this folder's file system does not make sparse files")
+    used = dir_bytes(mdir(cdir, server) / "a.zarr")
+    apparent = sum(
+        os.lstat(os.path.join(d, n)).st_size
+        for d, _dirs, files in os.walk(mdir(cdir, server) / "a.zarr")
+        for n in files
+    )
+    assert apparent > used + 100 * 10**6
+    report = cache.evict(str(cdir), limit_bytes=used, limit_days=14)  # fits: real usage <= cap
+    assert report["stores"] == [] and report["bytes_left"] == used
+    report = cache.evict(str(cdir), limit_bytes=used - 1, limit_days=14)
+    assert len(report["stores"]) == 1 and report["bytes_freed"] == used
+    assert report["bytes_left"] == 0
+
+
+def test_the_owner_of_a_file_is_the_longest_store_root_above_it():
+    class S:
+        def __init__(self, root):
+            self.root = root
+
+    for roots in (
+        ["a.zarr", "b.zarr", "a.zarr/inner", "c/d/e.zarr"],
+        ["", "x", "x/y"],
+        ["x/y"],
+        [],
+    ):
+        table = {r: S(r) for r in roots}
+        for key in (
+            "a.zarr/0/1",
+            "a.zarr/inner/0",
+            "a.zarr",
+            "b.zarr/.zgroup",
+            "c/d/e.zarr/0/0",
+            "c/d/f",
+            "x/y/z",
+            "x/q",
+            "top",
+            "a.zarrx/0",
+            "x/y",
+        ):
+            brute = [r for r in roots if r == "" or key.startswith(r + "/")]
+            want = table[max(brute, key=len)] if brute else None
+            assert cache._owner(table, key) is want, (roots, key)
 
 
 def test_the_marker_is_what_counts_not_the_files_mtime(bucket, server, cdir):
@@ -474,7 +533,9 @@ def test_foreground_reads_do_not_wait_for_a_fill_that_is_held_back_by_the_disk(
     st, key = storage.resolve("s3://bkt/many.zarr")
     st._nwriters = 1  # one slow writer: the backlog fills up at once
     st.write_limit = 48 * 1024  # three objects
-    m = cache.start_mirror(st, key, None, connections=8)
+    # the in-process engine: its fetched objects wait for the bounded writer pool (a child writes
+    # its own files and has no such backlog)
+    m = cache.start_mirror(st, key, None, connections=8, procs=0)
     t0 = time.perf_counter()
     wait_for(lambda: st._wbytes >= 32 * 1024, 10, "the backlog")
     assert st.peak_wbytes <= st.write_limit  # the fill alone never goes past the bound
@@ -552,7 +613,7 @@ def rank_key(planner, key):
 
 
 def test_the_fill_begins_before_the_listing_is_complete_and_in_the_planners_order(
-    bucket, server, cdir, monkeypatch
+    bucket, server, cdir, monkeypatch, engine
 ):
     make_image(bucket)
     monkeypatch.setattr(cache.Mirror, "GATE_TIMEOUT", 0.3)
@@ -600,7 +661,7 @@ def test_a_key_not_listed_yet_is_not_absent(bucket, server, cdir, monkeypatch):
 
 
 def test_a_warm_open_starts_from_the_persisted_manifest_while_a_fresh_listing_runs(
-    bucket, server, cdir, monkeypatch
+    bucket, server, cdir, monkeypatch, engine
 ):
     make_image(bucket)
     _st, m = open_mirror(url_of())
@@ -647,7 +708,7 @@ NEW_BYTES = b"added upstream"
 
 @pytest.mark.parametrize("fresh_process", [True, False])
 def test_a_key_added_upstream_is_read_while_a_warm_open_is_still_listing(
-    bucket, server, cdir, fresh_process
+    bucket, server, cdir, fresh_process, engine
 ):
     new = warm_then_add_a_key(bucket, server, cdir, fresh_process)
     server.list_delay = 1.2
@@ -670,7 +731,7 @@ def test_a_key_added_upstream_is_read_while_a_warm_open_is_still_listing(
 
 @pytest.mark.parametrize("fresh_process", [True, False])
 def test_a_failed_listing_never_leaves_the_old_manifest_saying_absent(
-    bucket, server, cdir, monkeypatch, fresh_process
+    bucket, server, cdir, monkeypatch, fresh_process, engine
 ):
     new = warm_then_add_a_key(bucket, server, cdir, fresh_process)
 
@@ -678,9 +739,14 @@ def test_a_failed_listing_never_leaves_the_old_manifest_saying_absent(
         raise StorageError("simulated listing failure")
 
     with monkeypatch.context() as mp:
-        mp.setattr(s3.S3Client, "list_pages", failing)
+        if engine == "inproc":
+            mp.setattr(s3.S3Client, "list_pages", failing)
+        else:  # the listing runs in a child: the server fails it (three tries per task)
+            server.fail_503 = 10_000
         st, m = open_mirror(url_of(), wait=False)
-        assert m.wait(15) and m.state == "failed" and "simulated" in str(m.error)
+        assert m.wait(15) and m.state == "failed"
+        assert "simulated" in str(m.error) or "server error" in str(m.error), m.error
+        server.fail_503 = 0
     assert st.read(new) == NEW_BYTES
     assert st.read_range(new, 0, 5) == NEW_BYTES[:5]
     assert st.read_suffix(new, 3) == NEW_BYTES[-3:]
@@ -712,7 +778,9 @@ class SeriesPlanner:
         return [f"{self.root}/0/{k}" for k in range(3)]
 
 
-def test_a_series_folder_above_the_arrays_is_listed_with_the_delimiter_only(bucket, server, cdir):
+def test_a_series_folder_above_the_arrays_is_listed_with_the_delimiter_only(
+    bucket, server, cdir, engine
+):
     root = bucket / "series.zarr"
     group_v2(str(root), {"multiscales": []})
     group_v2(str(root / "0"), {})
@@ -737,7 +805,7 @@ def test_a_series_folder_above_the_arrays_is_listed_with_the_delimiter_only(buck
 
 
 def test_without_a_planner_the_whole_root_is_listed_as_one_and_still_streams(
-    bucket, server, cdir, monkeypatch
+    bucket, server, cdir, monkeypatch, engine
 ):
     make_image(bucket)
     server.max_page = 9

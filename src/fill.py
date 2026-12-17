@@ -10,6 +10,12 @@ A planner tells the fill engine (cache.Mirror) how to order the objects of one i
   list_prefixes()       optional: the key prefixes of the arrays, the one on screen first; the
                         engine lists those in parallel and starts fetching before the listing
                         of the whole store is done
+  shown_prefix()        optional: the key prefix (trailing "/") that holds every chunk of the time
+                        point on screen, or None; the engine lists it first on a cold open
+  group_rule()          optional: a JSON-able rule from which fillworker.make_grouper(rule) gives
+                        the same group(key); the fill children place every listed key with it, so
+                        the viewer's process does no per-key work (without it the engine calls
+                        group(key) itself)
 
 NGFFPlanner builds this from an ngff.Image. The order, nearest first:
 
@@ -24,12 +30,11 @@ An object key is placed by the array it lies under (the level's store key prefix
 index in its chunk key; shards that hold several time points count as the first of them.
 """
 
-import re
 import threading
 
+from .fillworker import make_grouper
 from .storage import METADATA_NAMES
 
-_DIGITS = re.compile(r"\d+")
 META = ("meta",)
 
 
@@ -42,6 +47,7 @@ class NGFFPlanner:
         self._listeners = []
         self._view = (int(level), int(t))
         self._levels = []  # (prefix, k, ndim, t_axis, time chunk length)
+        self._keyfns = {}  # level -> the array's chunk index -> key function, when it has one
         voxels = []
         for k, lv in enumerate(image.levels):
             arr = lv.array
@@ -56,6 +62,9 @@ class NGFFPlanner:
                 if shard:
                     tlen *= int(shard["per_shard"][t_axis])
             self._levels.append((prefix.strip("/"), k, arr.ndim, t_axis, max(1, tlen)))
+            keyfn = getattr(arr, "_key", None)
+            if callable(keyfn):
+                self._keyfns[k] = keyfn
             n = 1
             for s in arr.shape:
                 n *= int(s)
@@ -65,6 +74,14 @@ class NGFFPlanner:
         order = sorted(range(len(voxels)), key=lambda k: (voxels[k], -k))
         self._coarse_rank = {k: i for i, k in enumerate(order)}  # 0 = coarsest
         self._tlen = {row[1]: row[4] for row in self._levels}
+        self._rule = {
+            "meta": sorted(METADATA_NAMES),
+            "meta_group": list(META),
+            "levels": [
+                [prefix, k, ndim, t_axis] for prefix, k, ndim, t_axis, _tlen in self._levels
+            ],
+        }
+        self._group = make_grouper(self._rule)
 
     # -- the view ----------------------------------------------------------------
 
@@ -96,19 +113,37 @@ class NGFFPlanner:
 
     # -- the planner interface -----------------------------------------------------
 
+    def group_rule(self):
+        """The rule the fill children place keys with (see the module docstring)."""
+        return self._rule
+
+    def shown_prefix(self):
+        """The key prefix (with a trailing "/") under which every chunk key of the on-screen time
+        point of the current level lies: only when time is the first axis and the array's chunk
+        keys have "/" as separator (v3 default "c/<t>/..." and v2 "<t>/..."); a layout that
+        keeps a time point in one file name ("<t>.0.0") or time further in has none: None."""
+        level, t = self.view
+        row = next((r for r in self._levels if r[1] == level), None)
+        keyfn = self._keyfns.get(level)
+        if row is None or keyfn is None:
+            return None
+        prefix, _k, ndim, t_axis, tlen = row
+        if not prefix or t_axis != 0 or ndim < 2:
+            return None
+        tc = max(0, min(t, self.nt - 1)) // tlen
+        try:
+            rel = keyfn((tc,) + (0,) * (ndim - 1))
+        except Exception:
+            return None
+        parts = rel.split("/")
+        j = len(parts) - ndim  # the segment of the time index; the other axes follow, each its own
+        if j < 0 or parts[j] != str(tc) or any(p != "0" for p in parts[j + 1 :]):
+            return None
+        return prefix + "/" + "/".join(parts[: j + 1]) + "/"
+
     def group(self, key):
         """("meta",), (level, time chunk index), or None for a key that cannot be placed."""
-        if key.rpartition("/")[2] in METADATA_NAMES:
-            return META
-        for prefix, k, ndim, t_axis, _tlen in self._levels:
-            if prefix and not key.startswith(prefix + "/"):
-                continue
-            rel = key[len(prefix) + 1 :] if prefix else key
-            digits = _DIGITS.findall(rel)
-            if len(digits) != ndim:
-                return None
-            return (k, int(digits[t_axis]) if t_axis is not None else 0)
-        return None
+        return self._group(key)
 
     def rank(self, group):
         """Sort key of a group for the current view (smaller first)."""

@@ -242,7 +242,7 @@ def test_open_image_through_the_mirror_matches_the_source(bucket, server, cdir):
     assert server.gets == gets
 
 
-def test_warm_store_reopens_with_zero_gets(bucket, server, cdir):
+def test_warm_store_reopens_with_zero_gets(bucket, server, cdir, engine):
     data, levels = make_image(bucket)
     keys = source_keys(bucket, IMG + "/")
     _st, m = open_mirror(url_of())
@@ -357,24 +357,36 @@ def test_a_truncated_or_extended_cache_file_is_refetched(bucket, server, cdir):
         assert st.read(key) == want and server.gets == {key: 1}
 
 
-def test_md5_mismatch_is_retried_then_refused_and_never_committed(bucket, server, cdir):
+def test_md5_mismatch_is_never_committed_and_the_entry_stays_a_miss(bucket, server, cdir):
+    """The foreground read returns its bytes after the Content-Length check (the MD5 moved to the
+    deferred writer, T15); a body whose MD5 differs from the ETag is not written, the entry stays
+    a miss, and the next read fetches it again. (Before T15 the read itself refetched.)"""
     make_image(bucket)
     st, _ = storage.resolve(url_of())
     k1, k2 = f"{IMG}/0/0/0/0/0/0", f"{IMG}/0/1/0/0/0/0"
+    good1, good2 = (bucket / k1).read_bytes(), (bucket / k2).read_bytes()
     server.corrupt = 1  # one bad download, then good ones
-    assert st.read(k1) == (bucket / k1).read_bytes()
-    assert server.gets[k1] == 2
+    got = st.read(k1)
+    assert len(got) == len(good1) and got != good1  # what the wire gave
+    assert server.gets[k1] == 1  # no refetch on the read path
     assert st.wait_writes(5)
-    assert (mdir(cdir, server) / k1).read_bytes() == (bucket / k1).read_bytes()
-    server.corrupt = 5
-    with pytest.raises(StorageError, match="bad download"):
-        st.read(k2)
-    assert server.gets[k2] == 2
-    assert st.wait_writes(5)
-    assert not (mdir(cdir, server) / k2).exists()
+    assert st.rejected_bodies == 1 and st.write_errors == 0
+    assert not (mdir(cdir, server) / k1).exists()  # not written
     assert not [f for f in tree(cdir) if cache.TMP_MARK in f]
+    assert st.read(k1) == good1 and server.gets[k1] == 2  # a miss again: fetched again
+    assert st.wait_writes(5)
+    assert (mdir(cdir, server) / k1).read_bytes() == good1
+    assert st.rejected_bodies == 1
+    server.corrupt = 5  # every download bad
+    for _try in range(2):
+        assert st.read(k2) != good2
+        assert st.wait_writes(5)
+        assert not (mdir(cdir, server) / k2).exists()
+    assert st.rejected_bodies == 3 and server.gets[k2] == 2
     server.corrupt = 0
-    assert st.read(k2) == (bucket / k2).read_bytes()
+    assert st.read(k2) == good2
+    assert st.wait_writes(5)
+    assert (mdir(cdir, server) / k2).read_bytes() == good2
 
 
 def test_multipart_etag_is_not_an_md5_and_is_not_checked(bucket, server, cdir):
@@ -473,7 +485,7 @@ def test_an_error_in_the_shared_fetch_reaches_every_waiter(bucket, server, cdir)
     assert st.read(key) == (bucket / key).read_bytes()  # a failure is not remembered
 
 
-def test_foreground_and_filler_share_one_fetch(bucket, server, cdir, monkeypatch):
+def test_foreground_and_filler_share_one_fetch(bucket, server, cdir, monkeypatch, engine):
     monkeypatch.setenv("NGFF_CACHE_FILL_CONNECTIONS", "4")
     make_image(bucket)
     server.delay = 0.05
@@ -482,14 +494,20 @@ def test_foreground_and_filler_share_one_fetch(bucket, server, cdir, monkeypatch
     got = {k: st.read(k) for k in keys}  # foreground reads everything while the fill runs
     assert m.wait(30)
     assert all(got[k] == (bucket / k).read_bytes() for k in keys)
-    assert server.gets == {k: 1 for k in keys}  # nothing fetched twice
+    if engine == "inproc":  # one engine, one fetch per object, whoever asks first
+        assert server.gets == {k: 1 for k in keys}  # nothing fetched twice
+    else:  # a child and the reader do not know of each other's fetch in flight: an object is
+        # fetched by one of them, or by both when they meet; never more, never wrong bytes
+        # (a child skips what the reader has already written)
+        assert set(server.gets) == set(keys) and max(server.gets.values()) <= 2
+        assert tree(mdir(cdir, server) / IMG) == tree(bucket / IMG)
 
 
 # ---------------------------------------------------------------------------
 # Fill
 
 
-def test_fill_equals_the_source_byte_for_byte(bucket, server, cdir):
+def test_fill_equals_the_source_byte_for_byte(bucket, server, cdir, engine):
     data, levels = make_image(bucket)
     make_image(bucket, "other.zarr")  # outside the root: must not be mirrored
     (bucket / IMG / "extra").mkdir()
@@ -513,7 +531,7 @@ def test_fill_equals_the_source_byte_for_byte(bucket, server, cdir):
         np.testing.assert_array_equal(a.levels[k].array.read(None), lv)
 
 
-def test_listing_is_paginated_and_runs_off_the_callers_thread(bucket, server, cdir):
+def test_listing_is_paginated_and_runs_off_the_callers_thread(bucket, server, cdir, engine):
     make_image(bucket)
     server.max_page = 7
     t0 = time.perf_counter()
@@ -527,7 +545,7 @@ def test_listing_is_paginated_and_runs_off_the_callers_thread(bucket, server, cd
     assert m.progress().objects_total == len(keys)
 
 
-def test_fill_order_follows_the_planner(bucket, server, cdir, monkeypatch):
+def test_fill_order_follows_the_planner(bucket, server, cdir, monkeypatch, engine):
     make_image(bucket)
     (bucket / IMG / "extra").mkdir()
     (bucket / IMG / "extra" / "readme.bin").write_bytes(b"stray")
@@ -569,7 +587,7 @@ def test_fill_order_follows_the_planner(bucket, server, cdir, monkeypatch):
     assert all(planner.group(k) == meta for k in first)
 
 
-def test_set_view_mid_fill_reorders_what_is_queued(bucket, server, cdir, monkeypatch):
+def test_set_view_mid_fill_reorders_what_is_queued(bucket, server, cdir, monkeypatch, engine):
     make_image(bucket)
     im = plain_image(url_of(), monkeypatch)
     planner = fill.NGFFPlanner(im, root_key=IMG)  # the view starts at level 0, t 0
@@ -611,7 +629,9 @@ def test_planner_groups_and_ranks(bucket, server, cdir, monkeypatch):
     assert seen == [(0, 3)] and p.rank((0, 3)) < p.rank((0, 0)) < p.rank((1, 3))
 
 
-def test_engine_works_without_a_planner_in_manifest_order(bucket, server, cdir, monkeypatch):
+def test_engine_works_without_a_planner_in_manifest_order(
+    bucket, server, cdir, monkeypatch, engine
+):
     monkeypatch.setenv("NGFF_CACHE_FILL_CONNECTIONS", "1")
     make_image(bucket)
     _st, m = open_mirror(url_of())
@@ -619,7 +639,7 @@ def test_engine_works_without_a_planner_in_manifest_order(bucket, server, cdir, 
     assert gets_order(server) == source_keys(bucket, IMG + "/")
 
 
-def test_foreground_read_jumps_the_fill_queue(bucket, server, cdir):
+def test_foreground_read_jumps_the_fill_queue(bucket, server, cdir, engine):
     make_image(bucket)
     keys = source_keys(bucket, IMG + "/")
     server.delay = 0.25
@@ -638,7 +658,7 @@ def test_foreground_read_jumps_the_fill_queue(bucket, server, cdir):
 
 
 def test_a_ranged_miss_moves_the_whole_object_to_the_top_of_the_queue(
-    bucket, server, cdir, monkeypatch
+    bucket, server, cdir, monkeypatch, engine
 ):
     monkeypatch.setenv("NGFF_CACHE_FILL_CONNECTIONS", "1")
     make_image(bucket)
@@ -659,7 +679,7 @@ def test_a_ranged_miss_moves_the_whole_object_to_the_top_of_the_queue(
     m.stop()
 
 
-def test_stop_returns_quickly_and_no_get_follows(bucket, server, cdir):
+def test_stop_returns_quickly_and_no_get_follows(bucket, server, cdir, engine):
     make_image(bucket)
     server.delay = 0.1
     st, m = open_mirror(url_of())
@@ -677,7 +697,7 @@ def test_stop_returns_quickly_and_no_get_follows(bucket, server, cdir):
     m.stop()  # twice is fine
 
 
-def test_stop_does_not_wait_for_a_hung_server(bucket, server, cdir):
+def test_stop_does_not_wait_for_a_hung_server(bucket, server, cdir, engine):
     make_image(bucket)
     server.delay = 0.05
     st, m = open_mirror(url_of())
@@ -689,7 +709,7 @@ def test_stop_does_not_wait_for_a_hung_server(bucket, server, cdir):
     assert time.perf_counter() - t0 < 2.0 and m.done
 
 
-def test_listing_failure_leaves_reads_working(bucket, server, cdir, monkeypatch):
+def test_listing_failure_leaves_reads_working(bucket, server, cdir, monkeypatch, engine):
     make_image(bucket)
     server.fail_503 = 10**6
     st, key = storage.resolve(url_of())
@@ -700,7 +720,7 @@ def test_listing_failure_leaves_reads_working(bucket, server, cdir, monkeypatch)
     assert st.read(k) == (bucket / k).read_bytes()
 
 
-def test_fill_throughput_is_bounded(bucket, server, cdir, monkeypatch):
+def test_fill_throughput_is_bounded(bucket, server, cdir, monkeypatch, engine):
     monkeypatch.setenv("NGFF_CACHE_FILL_CONNECTIONS", "32")
     root = bucket / "many.zarr"
     root.mkdir()
@@ -740,7 +760,12 @@ def have(cdir, server, name):
 
 
 def dir_bytes(path):
-    return sum(len(v) for v in tree(path).values())
+    """Real disk usage (st_blocks * 512) of every file below path, as the cap counts it."""
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for name in files:
+            total += cache.usage(os.lstat(os.path.join(dirpath, name)))
+    return total
 
 
 def test_eviction_by_size_is_least_recently_used_first(bucket, server, cdir):
@@ -950,12 +975,14 @@ def test_no_secret_in_any_file_name_file_repr_or_error(bucket, server, cdir, mon
     with pytest.raises(StorageError) as e:
         st.read("../x")
     texts.append(str(e.value))
-    server.corrupt = 5
-    os.unlink(mdir(cdir, server) / IMG / "0" / "0" / "0" / "0" / "0" / "0")
-    with pytest.raises(StorageError) as e:
-        st.read(f"{IMG}/0/0/0/0/0/0")
+    key = f"{IMG}/0/0/0/0/0/0"
+    raw = (bucket / key).read_bytes()
+    os.unlink(mdir(cdir, server) / key)
+    (bucket / key).write_bytes(raw + b"x")  # changed after the listing: its size is refused
+    with pytest.raises(StorageError, match="bad download") as e:
+        st.read(key)
     texts.append(str(e.value))
-    server.corrupt = 0
+    (bucket / key).write_bytes(raw)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", WRONG_SECRET)
     _reset()
     st2, key = storage.resolve(url_of())

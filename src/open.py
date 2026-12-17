@@ -176,14 +176,19 @@ class _MirrorWatch:
                 return
             if mirror.done and mirror.state == "stopped":
                 return
+            noted = mirror.fill_note
+            if noted:  # the fill runs in this process, not in child processes
+                self._log("info", f"{name}: {noted}")
             p0 = mirror.progress()
             where = mirror.store.cache_root
             self._log("info", f"{name}: mirroring to {where}: {p0.objects_total} objects, "
                               f"{p0.bytes_total / 1e9:.2f} GB ({mirror.initial_objects} "
                               "already there)")
-            mirror.wait()
+            mirror.wait_fill()  # not the eviction sweep that may follow the fill
             if mirror.state == "stopped":
                 return
+            if mirror.fill_note and mirror.fill_note != noted:  # a child died during the fill
+                self._log("warning", f"{name}: {mirror.fill_note}")
             seconds = max(mirror.seconds, 1e-3)
             p1 = mirror.progress()
             if mirror.error is not None:
@@ -206,6 +211,11 @@ class _MirrorWatch:
                 self._log("warning", f"{name}: {mirror.store.write_errors} objects could not be "
                                      f"written to {where} (disk full or no permission?); they "
                                      "are read from S3 each time")
+            rejected = getattr(mirror.store, "rejected_bodies", 0)
+            if rejected:
+                self._log("warning", f"{name}: {rejected} objects read from S3 failed their MD5 "
+                                     "check when they were to be written to the cache; they were "
+                                     "not cached and are read from S3 again")
         except Exception as e:  # never raise into the log loop
             self._log("warning", f"{name}: scratch mirror log stopped: {_short(e)}")
 

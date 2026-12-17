@@ -47,17 +47,26 @@ S3 stores, and a saved session records the URL, never a credential.
 An S3 store is also copied, in the background while you look at it, to the lab&rsquo;s shared
 scratch cache (<code>/mmfs1/scratch/jacks.local/microscopy/ngff-cache</code>, on by default;
 everyone on Argus or Endor sees all of it): what the viewer needs comes first, the rest of the
-store is copied at full speed (<code>NGFF_CACHE_FILL_CONNECTIONS</code>), and the next look, by
-you or anyone else, reads from scratch. Several windows and users can fill the same store at
-once. A filled mirror is a plain local zarr store. If the folder is missing or unreadable the
+store is copied at full speed, and the next look, by you or anyone else, reads from scratch.
+The copy runs in child processes (<code>NGFF_CACHE_FILL_PROCS</code>, default 2, sharing
+<code>NGFF_CACHE_FILL_CONNECTIONS</code>, default 32), so it does not slow the viewer (the
+time point on screen is listed and copied first; the children check and sort the listed keys, so
+ChimeraX does almost nothing for the copy); it reaches
+about 480&ndash;500 MB/s from Endor, bounded by the scratch&rsquo;s per-file write cost (the log
+says once if it has to run inside ChimeraX instead, or when <code>NGFF_CACHE_FILL_PROCS</code> is
+0). What you look at is shown as soon as it arrives: the checksum and the write of an object
+you read that was not cached yet wait until the viewer has been idle for a moment (at most
+<code>NGFF_CACHE_DEFER_MB</code>, default 512 MB, wait this way; a read beyond that is shown
+all the same and copied later by the fill). Several windows and users can fill the same store at once. A filled mirror is a plain local zarr store. If the folder is missing or unreadable the
 log says so once and the store is read straight from S3; if it is readable but not writable by
 you it is used read-only (nothing is written or filled). <code>NGFF_CACHE_DIR</code> names
 another folder, which must be dedicated to the cache (empty, or already an ngff cache folder: a
 folder that holds anything else is not used, the log says why), and an empty value turns the
 cache off. Folders are made with mode 2770 and files
 0660 so the group can share them. Whole stores are removed least recently used first above
-<code>NGFF_CACHE_MAX_GB</code> (2000) or after <code>NGFF_CACHE_MAX_DAYS</code> (14) unused, never
-one used in the last 30 minutes; book-keeping lives in <code>.ngff-cache/</code> inside the
+<code>NGFF_CACHE_MAX_GB</code> (2000, counted as the space the files really take on disk) or after
+<code>NGFF_CACHE_MAX_DAYS</code> (14) unused, never one used in the last 30 minutes (the clean-up
+runs in a process of its own at low priority, so it never holds up opening or playing); book-keeping lives in <code>.ngff-cache/</code> inside the
 folder, and nothing secret is stored.
 </p>
 

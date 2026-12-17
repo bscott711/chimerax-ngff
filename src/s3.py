@@ -183,6 +183,11 @@ def _home(home):
     return home if home is not None else os.path.expanduser("~")
 
 
+def _strip(value):
+    """A credential without the whitespace, CR and LF a stray line ending leaves around it."""
+    return value.strip() if value else value
+
+
 def _credentials_path(environ, home):
     return environ.get("AWS_SHARED_CREDENTIALS_FILE") or os.path.join(
         _home(home), ".aws", "credentials"
@@ -195,10 +200,10 @@ def load_credentials(environ=os.environ, home=None):
     Raises StorageError (never quoting a secret) when there are none, or when the file is
     readable by group or other.
     """
-    key = environ.get("AWS_ACCESS_KEY_ID")
-    secret = environ.get("AWS_SECRET_ACCESS_KEY")
+    key = _strip(environ.get("AWS_ACCESS_KEY_ID"))
+    secret = _strip(environ.get("AWS_SECRET_ACCESS_KEY"))
     if key and secret:
-        return Credentials(key, secret, environ.get("AWS_SESSION_TOKEN"))
+        return Credentials(key, secret, _strip(environ.get("AWS_SESSION_TOKEN")))
     path = _credentials_path(environ, home)
     profile = environ.get("AWS_PROFILE") or "default"
     found = os.path.isfile(path)
@@ -213,13 +218,13 @@ def load_credentials(environ=os.environ, home=None):
         except (configparser.Error, OSError, UnicodeDecodeError) as e:
             raise StorageError(f"cannot read credentials file {path}: {type(e).__name__}") from None
         if parser.has_section(profile):
-            key = parser.get(profile, "aws_access_key_id", fallback=None)
-            secret = parser.get(profile, "aws_secret_access_key", fallback=None)
+            key = _strip(parser.get(profile, "aws_access_key_id", fallback=None))
+            secret = _strip(parser.get(profile, "aws_secret_access_key", fallback=None))
             if key and secret:
                 return Credentials(
-                    key.strip(),
-                    secret.strip(),
-                    parser.get(profile, "aws_session_token", fallback=None),
+                    key,
+                    secret,
+                    _strip(parser.get(profile, "aws_session_token", fallback=None)),
                 )
     where = f"profile [{profile}] in {path}" if found else f"{path} (not found)"
     raise StorageError(
@@ -486,6 +491,15 @@ class S3Client:
                         key,
                         e.verify_message,
                         "; set CHIMERAX_NGFF_S3_CA_BUNDLE to a CA file",
+                    )
+                except ValueError:
+                    # http.client rejects a header value with CR/LF and quotes it in its message:
+                    # name no value, do not retry.
+                    self._fail(
+                        "request refused",
+                        bucket,
+                        key,
+                        "a credential holds a character that is not allowed in an HTTP header",
                     )
                 except (OSError, http.client.HTTPException) as e:
                     error = e

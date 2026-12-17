@@ -41,11 +41,17 @@ miss and is fetched again.
 Reads
   read(key)        a cached file whose size matches the manifest (when the manifest knows the key)
                    is returned with no request. Else the object is fetched now on the caller's
-                   thread (never queued behind fill work), validated (length, size, MD5 when the
-                   ETag is a plain MD5) and returned; the file is written by a small writer pool,
-                   off the caller's thread. One fetch per object at a time: a second reader (or
-                   the filler) takes the bytes of the fetch in flight, also while they are still
-                   being written.
+                   thread (never queued behind fill work), checked (Content-Length, the manifest's
+                   size) and returned at once. The MD5 (against the ETag, when it is a plain MD5)
+                   and the write are deferred: the writer pool takes the bytes only when the
+                   viewer has been idle for FILL_HOLD_OFF (a read in progress or waiting, or one
+                   that ended less than that ago, keeps it off), checks the MD5 and writes; a body
+                   that fails the MD5 is not written (the next read fetches it again). The bytes
+                   waiting for that are bounded (DEFER_BYTES, NGFF_CACHE_DEFER_MB): a read whose
+                   bytes would overflow the buffer is returned all the same and its file is not
+                   written (the fill fetches it later). One fetch per object at a time: a second
+                   reader (or the filler) takes the bytes of the fetch in flight, also while they
+                   are waiting to be written (it checks the MD5 itself, once).
   read_range, read_suffix   from the cached file; a miss is a direct ranged read and puts the
                    whole object at the top of the fill queue.
   exists, list     from the manifest once a listing is complete, else from S3. A listing is
@@ -59,20 +65,52 @@ fill queue as the listing pages arrive: the fill starts within about a second of
 does not wait for the whole listing. A warm open starts from the persisted manifest at once
 while a fresh listing runs; objects that changed upstream are dropped and fetched again. Keys
 not listed yet are not "absent": a missing key is answered from the manifest only when the
-listing is complete (finished during this open; see Reads). NGFF_CACHE_FILL_CONNECTIONS workers
-(default 32) fetch on their own S3Client (their own connection pool). Foreground reads use the
-shared 16-slot client, so they never wait for fill; and while the viewer is reading (a foreground
-read in progress or waiting, and FILL_HOLD_OFF after the last one) the fill has at most
-FILL_BUSY_CAP (2) requests in progress, all `connections` when it is idle, so the fill leaves
-the wire to the viewer and still moves.
-Fetched objects go to the writer pool, which verifies the MD5, writes and
-renames; the bytes waiting for the pool are bounded (WRITE_QUEUE_BYTES), which slows the fill
+listing is complete (finished during this open; see Reads).
+
+The listing and the fill run in child processes (fillworker.py, stdlib only;
+NGFF_CACHE_FILL_PROCS of them, default 2, sharing NGFF_CACHE_FILL_CONNECTIONS connections,
+default 32), so the receive, the MD5 and the disk writes never share the viewer's GIL: a fill in
+the viewer's process makes a cold read twice as slow, and one Python process cannot receive
+faster than about 560 MB/s. The parent keeps the order (manifest, planner, boosts, set_view): it
+sends each child a small window of objects at a time, in the planner's order, and takes the
+listing's keys, and the results, from the children's lines; the credentials go to a child on its
+stdin only, and a child skips an object whose file is already there with the listed size (the
+parent makes no per-key lstat). The children also do the per-key work of the listing: a child
+checks each key (check_key) and places it in its planner group with the rule the planner sent at
+the start (fill.NGFFPlanner.group_rule), and sends a page as batches of one group each; the parent
+takes a batch with a few dict updates and no work per key, and a child reports objects done in
+batches too (fillworker.py, protocol). On a cold open the planner's shown time point (when its
+folder can be named: fill.NGFFPlanner.shown_prefix) is listed first, then the arrays whole (the keys
+that come twice are in the manifest and the queue once). An object the viewer is fetching when the
+fill's turn for it comes (its flight is in the table until its file is written) is looked at again
+later: by then a child finds the file, or the write was dropped and the child fetches it. A child
+that does not start, does not say hello within HELLO_TIMEOUT, or dies, and
+NGFF_CACHE_FILL_PROCS=0, give the in-process engine (one log line):
+NGFF_CACHE_FILL_CONNECTIONS workers fetch on their own S3Client (their own connection pool). The
+fill ends when the mirror stops, the parent exits or the pipe closes (a child exits at EOF).
+Foreground reads use the shared 16-slot client, so they never wait for fill. With
+FILL_CHILD_BUSY_CAP set (default None: off, the children do not slow the viewer) the children are
+told by `C n` to have at most n requests in progress while the viewer is reading; the in-process
+engine always does that: while the viewer is reading (a foreground read in progress or waiting,
+and FILL_HOLD_OFF after the last one) at most FILL_BUSY_CAP (2) requests are in progress, all
+`connections` when it is idle.
+In the in-process engine fetched objects go to the writer pool, which verifies the MD5, writes
+and renames; the bytes waiting for the pool are bounded (WRITE_QUEUE_BYTES), which slows the fill
 down and never a foreground read. The order comes from a planner (fill.py): metadata, then
 what is on screen, then the playhead forward, then the other levels. set_view re-orders what is
 still queued.
 
 Disposal (evict): NGFF_CACHE_MAX_GB (2000) and NGFF_CACHE_MAX_DAYS (14) for the whole shared
-folder. Whole stores go, least recently used first, by the mtime of the store's "used" marker
+folder. Sizes are real disk usage (st_blocks * 512), in the cap and in the report. A sweep runs in a
+child process (fillworker.py evict, nice 10; a thread of this process when there is no interpreter
+or NGFF_CACHE_FILL_PROCS=0), so a walk of a large cache (tens of CPU-seconds and thousands of stat
+calls) costs this process nothing, and never on the caller of open, resolve or start_mirror or on a
+reader. The child is told which roots this process has open (also the ones opened while it walks)
+and stops when this process exits. A sweep is started at mirror start at most every
+max(EVICT_INTERVAL, EVICT_SPACING x the last sweep's duration); the duration is kept, with the time,
+in the shared book-keeping file .ngff-cache/evicted (JSON, atomic, mode 0660 in the 2770 folder: any
+lab user can write it); one more sweep runs when a fill that fetched something ends. Whole stores
+go, least recently used first, by the mtime of the store's "used" marker
 (touched at open and every couple of minutes while open; never atime). A store whose marker is
 less than 30 minutes old is never removed (another process may have it open), nor one open in
 this process; temp files go when more than an hour old; orphan files (no manifest covers them)
@@ -86,11 +124,14 @@ import atexit
 import bisect
 import collections
 import hashlib
+import itertools
 import json
 import os
 import re
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 from collections import deque, namedtuple
@@ -101,9 +142,11 @@ from .storage import S3Store, StorageError
 
 DEFAULT_CACHE_DIR = "/mmfs1/scratch/jacks.local/microscopy/ngff-cache"
 DEFAULT_FILL_CONNECTIONS = 32
+DEFAULT_FILL_PROCS = 2
 DEFAULT_MAX_GB = 2000.0
 DEFAULT_MAX_DAYS = 14.0
 DEFAULT_WRITERS = 16
+DEFAULT_DEFER_MB = 512
 
 DIR_MODE = 0o2770  # every directory made here (setgid: new entries keep the folder's group)
 FILE_MODE = 0o660  # every file made here
@@ -114,14 +157,18 @@ TMP_MAX_AGE = 3600.0  # a temp file older than this is stale (seconds)
 ACTIVE_WINDOW = 1800.0  # a store used this recently is never evicted (seconds)
 STAMP_INTERVAL = 120.0  # last-used stamp refresh while open (seconds)
 EVICT_INTERVAL = 600.0  # at most one eviction walk per this at mirror start (seconds)
+EVICT_SPACING = 10.0  # ... and not before this many times the last walk's duration have passed
 WRITE_QUEUE_BYTES = 256 * 1024 * 1024  # most bytes waiting for the writer pool (fill waits)
 LIST_WORKERS = 6  # listing requests in flight at most
 GATE_TIMEOUT = 0.8  # the fill waits at most this long for the first page of every listing
 FILL_BUSY_CAP = 2  # fill requests in progress at most while the viewer is reading (T08)
 FILL_HOLD_OFF = 0.05  # s the viewer counts as reading after its last read ended
+FILL_CHILD_BUSY_CAP = None  # requests in progress in all the fill children while the viewer reads
+HELLO_TIMEOUT = 5.0  # s a fill child has to say hello before the in-process engine is used
 MANIFEST_VERSION = 1
 
 _MISSING = object()
+_UNPLACED = object()  # a listed batch the child did not place (the planner has no group_rule)
 _MD5 = re.compile(r"[0-9a-fA-F]{32}")
 _HOST = re.sub(r"[^A-Za-z0-9-]", "_", socket.gethostname().split(".")[0]) or "host"
 
@@ -212,8 +259,22 @@ def fill_connections(environ=os.environ):
     return _number(environ, "NGFF_CACHE_FILL_CONNECTIONS", DEFAULT_FILL_CONNECTIONS, int)
 
 
+def fill_procs(environ=os.environ):
+    """Fill child processes (NGFF_CACHE_FILL_PROCS, default 2; 0 = fill in this process)."""
+    try:
+        return max(0, int(environ["NGFF_CACHE_FILL_PROCS"]))
+    except (KeyError, ValueError):
+        return DEFAULT_FILL_PROCS
+
+
 def writers(environ=os.environ):
     return _number(environ, "NGFF_CACHE_WRITERS", DEFAULT_WRITERS, int)
+
+
+def defer_bytes(environ=os.environ):
+    """Most bytes of foreground reads that may wait to be checked and written (NGFF_CACHE_DEFER_MB,
+    default 512). A read that would overflow it is not written (the fill fetches it later)."""
+    return int(_number(environ, "NGFF_CACHE_DEFER_MB", DEFAULT_DEFER_MB, float) * 1024 * 1024)
 
 
 def max_bytes(environ=os.environ):
@@ -477,6 +538,9 @@ class MirrorStore(S3Store):
         self.base = os.path.join(self.cache_root, self.host, bucket)
         self.write_errors = 0
         self.write_limit = WRITE_QUEUE_BYTES
+        self.defer_limit = defer_bytes()
+        self.dropped_writes = 0  # foreground writes dropped because the defer buffer was full
+        self.rejected_bodies = 0  # foreground bodies whose MD5 failed at write time (not written)
         self.peak_wbytes = 0  # most bytes that waited for the writer pool at once
         self._roots = {}
         self._engines = []
@@ -491,7 +555,9 @@ class MirrorStore(S3Store):
         self._wcond = threading.Condition()
         self._wq_fg = deque()
         self._wq_fill = deque()
-        self._wbytes = 0  # bytes queued or being written
+        self._wbytes = 0  # fill bytes queued or being written
+        self._dbytes = 0  # foreground bytes waiting for the viewer to be idle, or being written
+        self._watching = False  # one writer thread times the viewer's idleness
         self._wjobs = 0  # jobs queued or being written
         self._wthreads = []
         self._wclosed = False
@@ -677,11 +743,16 @@ class MirrorStore(S3Store):
     def _enter_fg(self):
         with self._flock:
             self._fg_active += 1
+        if FILL_CHILD_BUSY_CAP is not None:
+            for engine in tuple(self._engines):
+                engine._fg_changed()
 
     def _leave_fg(self):
         with self._flock:
             self._fg_active -= 1
             self._fg_last_end = time.monotonic()
+        for engine in tuple(self._engines):  # held-back fill workers need not poll
+            engine._fg_changed()
 
     def close(self):
         """Stop this store's mirrors, the writer pool and the fill connections."""
@@ -757,8 +828,11 @@ class MirrorStore(S3Store):
             t.start()
 
     def _submit(self, job, block, stop=None):
-        """Queue a write. block=True (fill) waits while too many bytes wait already; foreground
-        jobs never wait. False when the pool is closed or stop() says so (nothing is queued)."""
+        """Queue a write. block=True (fill) waits while too many bytes wait already; a
+        foreground job (the viewer's read, written when the viewer is idle) never waits: when its
+        bytes would overflow the defer buffer (defer_limit) it is dropped, the fill fetches that
+        object later. False when nothing is queued (dropped, the pool is closed or stop() says
+        so)."""
         with self._wcond:
             if block:
                 while (
@@ -770,11 +844,18 @@ class MirrorStore(S3Store):
                     self._wcond.wait(0.05)
             if self._wclosed or (stop and stop()):
                 queued = False
+            elif not job.fill and self._dbytes + job.nbytes > self.defer_limit:
+                self.dropped_writes += 1
+                queued = False
             else:
-                (self._wq_fill if job.fill else self._wq_fg).append(job)
-                self._wbytes += job.nbytes
+                if job.fill:
+                    self._wq_fill.append(job)
+                    self._wbytes += job.nbytes
+                    self.peak_wbytes = max(self.peak_wbytes, self._wbytes)
+                else:
+                    self._wq_fg.append(job)
+                    self._dbytes += job.nbytes
                 self._wjobs += 1
-                self.peak_wbytes = max(self.peak_wbytes, self._wbytes)
                 self._ensure_writers()
                 self._wcond.notify()
                 queued = True
@@ -782,19 +863,58 @@ class MirrorStore(S3Store):
             self._drop(job.full, job.flight)
         return queued
 
+    def _viewer_idle(self):
+        """True when no foreground request is in progress or waiting and the last one ended at
+        least FILL_HOLD_OFF ago: the deferred writes may start."""
+        return not self.fg_busy() and time.monotonic() - self._fg_last_end >= FILL_HOLD_OFF
+
+    def _idle_wait(self):
+        """How long until the viewer may be idle (a read in progress is polled; its end is not
+        signalled here)."""
+        if self.fg_busy():
+            return 0.05
+        return max(0.001, min(0.05, FILL_HOLD_OFF - (time.monotonic() - self._fg_last_end)))
+
+    def _next_job(self):
+        """The job a writer may take now, or None (caller holds _wcond). A fill job goes at
+        once (the fill holds itself back while the viewer reads); a foreground job only when the
+        viewer is idle."""
+        if self._wq_fg and self._viewer_idle():
+            return self._wq_fg.popleft()
+        if self._wq_fill:
+            return self._wq_fill.popleft()
+        return None
+
     def _writer(self):
         while True:
             with self._wcond:
-                while not (self._wq_fg or self._wq_fill) and not self._wclosed:
-                    self._wcond.wait()
-                if self._wclosed:
-                    return
-                job = (self._wq_fg or self._wq_fill).popleft()
+                job = None
+                while job is None:
+                    if self._wclosed:
+                        return
+                    job = self._next_job()
+                    if job is not None:
+                        break
+                    # foreground jobs wait for the viewer to be idle, and nothing signals that:
+                    # one writer at a time looks at the clock, the others sleep
+                    watch = bool(self._wq_fg) and not self._watching
+                    if watch:
+                        self._watching = True
+                    try:
+                        self._wcond.wait(self._idle_wait() if watch else None)
+                    finally:
+                        if watch:
+                            self._watching = False
+                if self._wq_fill or (self._wq_fg and self._viewer_idle()):
+                    self._wcond.notify()  # more to do: wake another writer
             try:
                 self._run_job(job)
             finally:
                 with self._wcond:
-                    self._wbytes -= job.nbytes
+                    if job.fill:
+                        self._wbytes -= job.nbytes
+                    else:
+                        self._dbytes -= job.nbytes
                     self._wjobs -= 1
                     self._wcond.notify_all()
 
@@ -803,13 +923,23 @@ class MirrorStore(S3Store):
         nbytes = job.nbytes
         try:
             data = job.data
-            if job.verify:  # a fill fetch: the MD5 is checked here, before anything is committed
+            if job.verify:  # the MD5 is checked here, before anything is committed
                 if self._problem(data, job.etag, job.size):
-                    data = self._download(job.full, job.size, job.client, attempts=1)
-                    if data is None:
-                        raise StorageError(f"s3://{self.bucket}/{job.full}: gone since the listing")
-                    nbytes = len(data)
-            self._commit(job.path, data)
+                    if job.client is None:  # a foreground read: it has its bytes; no file, the
+                        data = None  # entry stays a miss and the next read fetches it again
+                        with self._flock:
+                            self.rejected_bodies += 1
+                    else:  # a fill fetch: once more
+                        data = self._download(job.full, job.size, job.client, attempts=1)
+                        if data is None:
+                            raise StorageError(
+                                f"s3://{self.bucket}/{job.full}: gone since the listing"
+                            )
+                        nbytes = len(data)
+                else:
+                    job.flight.verified = True
+            if data is not None:
+                self._commit(job.path, data)
         except Exception as e:
             err = e
         finally:
@@ -826,26 +956,33 @@ class MirrorStore(S3Store):
     # -- fetching: one request per object at a time ----------------------------
 
     @staticmethod
-    def _problem(body, etag, size):
-        """ "" when the bytes are what the listing and the ETag say, else what is wrong."""
+    def _problem(body, etag, size, md5=True):
+        """ "" when the bytes are what the listing and the ETag say, else what is wrong
+        (md5=False: the size only)."""
         if size is not None and len(body) != size:
             return f"{len(body)} bytes, the listing says {size}"
-        if _MD5.fullmatch(etag or "") and hashlib.md5(body).hexdigest() != etag.lower():
+        if md5 and _MD5.fullmatch(etag or "") and hashlib.md5(body).hexdigest() != etag.lower():
             return "the MD5 of the bytes differs from the ETag"
         return ""
 
-    def _download(self, full, size, client, attempts=2):
-        """Validated bytes of the object (None when it does not exist)."""
+    def _get(self, full, size, client, attempts=2, md5=True):
+        """(validated bytes, etag) of the object, None when it does not exist. get_object has
+        compared the body with Content-Length; md5=False leaves the MD5 to the caller."""
         problem = ""
         for _attempt in range(attempts):
             got = client.get_object(self.bucket, full)
             if got is None:
                 return None
             body, etag = got
-            problem = self._problem(body, etag, size)
+            problem = self._problem(body, etag, size, md5)
             if not problem:
-                return body
+                return body, etag
         raise StorageError(f"s3://{self.bucket}/{full}: bad download ({problem})")
+
+    def _download(self, full, size, client, attempts=2):
+        """Validated bytes of the object (None when it does not exist)."""
+        got = self._get(full, size, client, attempts)
+        return None if got is None else got[0]
 
     def _join(self, full):
         """(flight, leader): the fetch in flight for the key, or a new one this caller leads."""
@@ -865,9 +1002,10 @@ class MirrorStore(S3Store):
         """Bytes of one object for a reader (cache, an in-flight fetch, or S3); None when it
         does not exist.
 
-        The leader of a fetch downloads and validates (length, size, MD5), publishes the bytes
-        to every waiter, hands them to the writer pool and returns without waiting for the disk.
-        An error reaches every waiter."""
+        The leader of a fetch downloads and checks the length (Content-Length, and the manifest's
+        size when it has one), publishes the bytes to every waiter, hands them to the deferred
+        writer (MD5 against the ETag, then the file, when the viewer is idle) and returns at once.
+        A waiter checks the MD5 itself. An error reaches every waiter."""
         path = self.path_of(full)
         flight, lead = self._join(full)
         if not lead:
@@ -878,14 +1016,19 @@ class MirrorStore(S3Store):
             if data is not None and not flight.verified:  # a fill fetch, not checked yet
                 if self._problem(data, flight.etag, size if size is not None else flight.size):
                     return self._download(full, size, self.client)
+                flight.verified = True
             return data
         self._enter_fg()
         fresh = False
         try:
-            data = self._from_cache(path, size)  # a fetch that finished a moment ago
-            if data is None:
-                data = self._download(full, size, self.client)
-                fresh = data is not None
+            got = self._get(full, size, self.client, md5=False)
+            if got is not None:
+                data, flight.etag = got
+                flight.size = size
+                flight.verified = False  # the writer checks the MD5; a waiter checks it itself
+                fresh = True
+            else:
+                data = None
             flight.data = data
         except BaseException as e:
             flight.error = e
@@ -896,7 +1039,10 @@ class MirrorStore(S3Store):
             self._leave_fg()
         flight.event.set()
         if fresh and not self.readonly:
-            self._submit(_Job(path, full, data, flight), block=False)
+            self._submit(
+                _Job(path, full, data, flight, verify=True, etag=flight.etag, size=size),
+                block=False,
+            )
         else:
             self._drop(full, flight)
         return data
@@ -1072,13 +1218,20 @@ class MirrorStore(S3Store):
 # Open roots and running mirrors (this process)
 
 _open_roots = collections.Counter()  # (cache_root, host, bucket, root) -> mirrors open on it
+_open_elsewhere = (
+    set()
+)  # roots open in the process that asked this one for a sweep (fillworker.py evict)
 _registry_lock = threading.Lock()
 _running = set()
+_sweeps = set()  # the eviction children running now
 
 
 def _open_add(key):
     with _registry_lock:
         _open_roots[key] += 1
+        sweeps = list(_sweeps)
+    for sweep in sweeps:  # a sweep that began before this open must know it too
+        sweep.tell_open(key)
 
 
 def _open_remove(key):
@@ -1088,11 +1241,17 @@ def _open_remove(key):
             del _open_roots[key]
 
 
+def add_open_elsewhere(key):
+    """In an eviction child: the parent has this root (cache_root, host, bucket, root) open."""
+    with _registry_lock:
+        _open_elsewhere.add(tuple(key))
+
+
 def _is_open(cache_root, host, bucket, root):
     with _registry_lock:
         return any(
             cr == cache_root and h == host and b == bucket and _overlap(r, root)
-            for (cr, h, b, r) in _open_roots
+            for (cr, h, b, r) in itertools.chain(_open_roots, _open_elsewhere)
         )
 
 
@@ -1113,17 +1272,359 @@ atexit.register(stop_all, 0.5)
 
 Progress = namedtuple("Progress", "objects_done objects_total bytes_done bytes_total")
 
+_PYTHON_NAME = re.compile(r"python[0-9.]*(\.exe)?", re.IGNORECASE)
+
+
+def _fill_python():
+    """The interpreter that runs the fill children, or None. Inside ChimeraX sys.executable is
+    the launcher, not a Python: the interpreter is then the one in sys.prefix."""
+    exe = sys.executable or ""
+    if _PYTHON_NAME.fullmatch(os.path.basename(exe)) and os.path.isfile(exe):
+        return exe
+    if os.name == "nt":
+        names = [os.path.join(sys.prefix, "python.exe")]
+    else:
+        v = sys.version_info
+        names = [
+            os.path.join(sys.prefix, "bin", n)
+            for n in (f"python{v[0]}.{v[1]}", f"python{v[0]}", "python")
+        ]
+    for path in names:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _worker_script():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "fillworker.py")
+
+
+def _child_error(text):
+    """An exception for the text of a child's report ("Name: message")."""
+    name, _, message = text.partition(": ")
+    return StorageError(message) if name == "StorageError" else RuntimeError(text)
+
+
+class _FillChild:
+    """One fill child process (fillworker.py) as the parent sees it: its pipes, the objects it
+    was sent and has not answered, and a thread that turns its lines into calls on the mirror.
+    The window of objects the parent sends is small, so a write to the child never blocks."""
+
+    def __init__(self, mirror, index, proc, threads):
+        self.m = mirror
+        self.index = index
+        self.proc = proc
+        self.threads = threads
+        self.window = 2 * threads  # objects sent and not answered, at most
+        self.cap = threads  # the last `C n` sent
+        self.hello = threading.Event()
+        self.dead = False  # the pipe closed
+        self.detached = False  # the mirror gave this child up: its lines are ignored
+        self.cpu = None  # (user, system) seconds, from its last line
+        self.inflight = {}  # key -> deque of the sizes sent under it
+        self.n_out = 0
+        self._lock = threading.Lock()  # inflight
+        self._wlock = threading.Lock()  # writes to stdin
+        self._stdin_open = True
+        self.reader = threading.Thread(
+            target=self._read, name=f"ngff-fill-read-{index}", daemon=True
+        )
+
+    def send(self, text):
+        """True when the line was written."""
+        data = text.encode("utf-8", "surrogateescape")
+        with self._wlock:
+            if not self._stdin_open:
+                return False
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return False
+        return True
+
+    def outstanding(self):
+        return self.n_out
+
+    def add(self, pairs):
+        """[(key, size)] was sent (call before the line is written: the answer may come back
+        at once)."""
+        with self._lock:
+            for key, size in pairs:
+                self.inflight.setdefault(key, deque()).append(size)
+            self.n_out += len(pairs)
+
+    def take(self, keys):
+        """The sizes of the oldest object sent under each of keys that the child was sent and has
+        not answered (keys it was not sent, or answers after detach(), are left out), as a list of
+        (key, size)."""
+        got = []
+        with self._lock:
+            if self.detached:
+                return got
+            inflight = self.inflight
+            for key in keys:
+                waiting = inflight.get(key)
+                if not waiting:
+                    continue
+                got.append((key, waiting.popleft()))
+                if not waiting:
+                    del inflight[key]
+            self.n_out -= len(got)
+        return got
+
+    def discard(self, pairs):
+        """The objects (key, size) that could not be sent after all."""
+        with self._lock:
+            for key, size in pairs:
+                waiting = self.inflight.get(key)
+                if waiting and size in waiting:
+                    waiting.remove(size)
+                    self.n_out -= 1
+                    if not waiting:
+                        del self.inflight[key]
+
+    def detach(self):
+        """Give the child up: [(key, size)] it was sent and has not answered."""
+        with self._lock:
+            self.detached = True
+            lost = [(k, size) for k, waiting in self.inflight.items() for size in waiting]
+            self.inflight, self.n_out = {}, 0
+        self.request_stop()
+        return lost
+
+    def request_stop(self):
+        """Tell the child to stop (Q, then EOF); never blocks."""
+        self.send("Q\n")
+        with self._wlock:
+            self._stdin_open = False
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def reap(self, budget):
+        """Wait up to budget s for the child to exit, then terminate it, then kill it."""
+        proc = self.proc
+        try:
+            proc.wait(max(0.0, budget))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        proc.terminate()
+        try:
+            proc.wait(0.3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(0.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _read(self):
+        m = self.m
+        page, common = [], []
+        try:
+            for raw in self.proc.stdout:
+                if self.detached:
+                    continue
+                line = raw.decode("utf-8", "surrogateescape")
+                if line.endswith("\n"):
+                    line = line[:-1]
+                tag, _, rest = line.partition(" ")
+                try:
+                    if tag == "B":
+                        page.append(json.loads(rest))
+                    elif tag == "E":
+                        m._child_done(self, json.loads(rest))
+                    elif tag == "V":
+                        common.append(rest)
+                    elif tag == "Z":
+                        m._lister_page(self, rest, page, common)
+                        page, common = [], []
+                    elif tag == "Y":
+                        m._lister_done(self, rest, None)
+                    elif tag == "U":
+                        prefix, text = json.loads(rest)
+                        m._lister_done(self, prefix, text)
+                    elif tag in "GMF":
+                        m._child_report(self, tag, rest)
+                    elif tag == "H":
+                        self.hello.set()
+                    elif tag == "X":
+                        user, system = rest.split()
+                        self.cpu = (float(user), float(system))
+                        m._note_cpu(self.cpu)
+                except (
+                    ValueError,
+                    TypeError,
+                    IndexError,
+                    KeyError,
+                ):  # a line this parent cannot read
+                    continue
+        finally:
+            self.dead = True
+            try:
+                self.proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+            m._child_gone(self)
+
+
+class _Sweep:
+    """One eviction sweep in a child process (fillworker.py evict): the walk's CPU and its
+    thousands of stat calls are not the viewer's. The child is told which roots this process has
+    open, and every one opened while it walks. It stops when this process exits (its stdin
+    closes) or cancel() is called."""
+
+    def __init__(self, cache_root, limit_bytes, limit_days):
+        self.cache_root = cache_root
+        self.limits = (limit_bytes, limit_days)
+        self.proc = None
+        self.cpu = None
+        self._wlock = threading.Lock()
+        self._stdin_open = True
+        self._started = False  # the header line has been written
+        self._early = []  # "A" lines asked for before that: they follow the header
+
+    def _send(self, text):
+        with self._wlock:
+            if not self._stdin_open or self.proc is None:
+                return False
+            try:
+                self.proc.stdin.write(text.encode("utf-8", "surrogateescape"))
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return False
+        return True
+
+    def tell_open(self, key):
+        line = "A " + json.dumps(list(key)) + "\n"
+        with self._wlock:
+            if not self._started:  # the child parses its first line as the header: wait
+                self._early.append(line)
+                return
+        self._send(line)
+
+    def _send_header(self, header):
+        """The header line, then the "A" lines that were asked for before it was written."""
+        first = (json.dumps(header) + "\n").encode("utf-8", "surrogateescape")
+        with self._wlock:
+            if not self._stdin_open or self.proc is None:
+                return False
+            try:
+                self.proc.stdin.write(first)
+                for line in self._early:
+                    self.proc.stdin.write(line.encode("utf-8", "surrogateescape"))
+                self._early = []
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return False
+            self._started = True
+        return True
+
+    def cancel(self):
+        self._send("Q\n")
+        with self._wlock:
+            self._stdin_open = False
+            try:
+                self.proc.stdin.close()
+            except (AttributeError, OSError, ValueError):
+                pass
+
+    def run(self):
+        """The sweep's report (a dict) once the child is done; None when no child could be started
+        (the caller sweeps on its own thread then). Blocks: call it on a thread of its own."""
+        python = _fill_python()
+        script = _worker_script()
+        if python is None or not os.path.isfile(script):
+            return None
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            proc = subprocess.Popen(
+                [python, "-I", script, "evict"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                creationflags=flags,
+            )
+        except OSError:
+            return None
+        self.proc = proc
+        hello = threading.Event()
+
+        def no_hello():
+            if not hello.is_set():
+                proc.kill()
+
+        timer = threading.Timer(HELLO_TIMEOUT, no_hello)
+        timer.daemon = True
+        timer.start()
+        report = error = None
+        with _registry_lock:
+            _sweeps.add(self)
+            open_now = [list(k) for k in _open_roots]
+        try:
+            header = {
+                "cache_root": self.cache_root,
+                "limit_bytes": self.limits[0],
+                "limit_days": self.limits[1],
+                "open": open_now,
+            }
+            if self._send_header(header):
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "surrogateescape").rstrip("\n")
+                    tag, _, rest = line.partition(" ")
+                    try:
+                        if tag == "H":
+                            hello.set()
+                        elif tag == "R":
+                            report = json.loads(rest)
+                        elif tag == "U":
+                            error = json.loads(rest)
+                        elif tag == "X":
+                            user, system = rest.split()
+                            self.cpu = (float(user), float(system))
+                    except (ValueError, TypeError):
+                        continue
+        finally:
+            timer.cancel()
+            with _registry_lock:
+                _sweeps.discard(self)
+            self.cancel()
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if report is not None:
+            return report
+        if error is not None:
+            raise RuntimeError(error)
+        if not hello.is_set():
+            return None  # it never started
+        raise RuntimeError("the eviction process exited without a report")
+
 
 class Mirror:
     """The fill of one store root. Made by start_mirror; stop() ends it."""
 
     GATE_TIMEOUT = GATE_TIMEOUT
 
-    def __init__(self, store, root, planner=None, connections=None):
+    def __init__(self, store, root, planner=None, connections=None, procs=None):
         self.store = store
         self.root = root
         self.planner = planner
         self.connections = connections or fill_connections()
+        self.procs = fill_procs() if procs is None else max(0, int(procs))
+        self.fill_note = None  # one line: why the fill runs in this process, when it does
+        self.child_cpu = []  # (user, system) seconds of each fill child that has exited
         self.error = None  # the listing (or another fatal) error; reads still work
         self.failed = 0  # objects the fill could not fetch
         self.last_error = None
@@ -1141,7 +1642,9 @@ class Mirror:
         self._key = (store.cache_root, store.host, store.bucket, root)
         self._stop = threading.Event()
         self._abort = False  # the listing failed: the fill ends
-        self._done = threading.Event()
+        self._done = threading.Event()  # everything is over, the end-of-fill sweep too
+        self._filled = threading.Event()  # the fill is over (not the sweep after it)
+        self._sweeping = False  # the thread is walking the cache after the fill
         self._listed = threading.Event()
         self._listing_over = threading.Event()  # every key is in the queue (or listing failed)
         self._gate = threading.Event()  # the fill may start (first pages are in, or timeout)
@@ -1155,6 +1658,7 @@ class Mirror:
         self._plock = threading.Lock()
         self._known = {}  # key -> [size, cached]; guarded by _plock
         self._alock = threading.Lock()
+        self._slotcond = threading.Condition(self._alock)  # a slot may be free (in-process)
         self._active = 0  # fill requests running now
         self._out = 0  # fetches handed out whose write is not finished yet (guarded by _plock)
         self._outcond = threading.Condition(self._plock)
@@ -1163,6 +1667,14 @@ class Mirror:
         self._thread = None
         self._timer = None
         self._closed = False
+        self._children = []  # the fill child processes (see _FillChild)
+        self._use_children = False  # the fill and the listing run in the children
+        self._closing = False  # the children are being stopped: their exit is not a failure
+        self._fblock = threading.Lock()
+        self._lister = None
+        self._later = []  # (key, size) the viewer was fetching when their turn came (the feeder's)
+        self._fresh = {}  # key -> (size, etag) of the listing of this open
+        self._old = None  # the persisted manifest's entries, or None
 
     def __repr__(self):
         return f"Mirror({self.store.url(self.root)!r}, {self.state}, {tuple(self.progress())})"
@@ -1212,6 +1724,11 @@ class Mirror:
         """Block until done; True if it is."""
         return self._done.wait(timeout)
 
+    def wait_fill(self, timeout=None):
+        """Block until the fill is over (state done, stopped or failed; the eviction sweep after
+        a fill may still be running, wait() waits for that too); True if it is."""
+        return self._filled.wait(timeout)
+
     def wait_listed(self, timeout=None):
         """Block until the manifest is complete (listed or failed); True if it is."""
         return self._listed.wait(timeout)
@@ -1231,19 +1748,26 @@ class Mirror:
         """Cancel queued work and join the threads (in-flight requests are abandoned after
         timeout seconds). Safe to call twice."""
         self._stop.set()
+        self._signal_children()
         with self._qcond:
             self._groups, self._order, self._boosted = {}, [], deque()
             self._pending = {}
             self._qcond.notify_all()
+        with self._slotcond:
+            self._slotcond.notify_all()
         if self._timer is not None:
             self._timer.cancel()
         self._gate.set()
         deadline = time.monotonic() + timeout
         for t in [self._thread] + list(self._workers):
+            if t is self._thread and self._sweeping:
+                continue  # it is walking the cache: not worth the wait, it ends on its own
             if t is not None and t is not threading.current_thread():
                 t.join(max(0.0, deadline - time.monotonic()))
+        self._reap_children(max(0.0, deadline - time.monotonic()))
         if self.state not in ("done", "failed"):
             self.state = "stopped"
+        self._filled.set()
         self._done.set()
         self._listed.set()
         if not self._closed:
@@ -1278,9 +1802,18 @@ class Mirror:
             if self._stop.is_set():
                 return
             self.state = "listing"
-            self._start_workers()
+            self._fresh, self._old = entries, old
+            self._start_fill()
             threading.Thread(target=self._evict_at_start, name="ngff-evict", daemon=True).start()
-            lister = _Lister(self, old, entries)
+            lister = self._lister = _Lister(self, old, entries)
+            if lister.remote and (
+                not self._use_children or any(c.dead for c in list(self._children))
+            ):
+                # a child died between the lister's making and the line above: _fall_back
+                # could not hand it the listing
+                if self._use_children:
+                    self._fall_back("a fill process exited")
+                lister.fail_over()
             lister.start()
             if old is not None:
                 self._ingest_new([(k, v[0]) for k, v in list(old.items())])
@@ -1300,20 +1833,30 @@ class Mirror:
             with self._qcond:
                 self._qcond.notify_all()
             self.state = "filling"
-            while any(t.is_alive() for t in self._workers):
-                for t in self._workers:
-                    t.join(0.05)
+            while True:
+                while any(t.is_alive() for t in self._workers):
+                    for t in self._workers:
+                        t.join(0.05)
+                    if self._stop.is_set():
+                        return
+                with self._outcond:  # every fetched object is written (or has failed)
+                    while self._out > 0 and not self._stop.is_set():
+                        self._outcond.wait(0.05)
                 if self._stop.is_set():
                     return
-            with self._outcond:  # every fetched object is written (or has failed)
-                while self._out > 0 and not self._stop.is_set():
-                    self._outcond.wait(0.05)
-            if self._stop.is_set():
-                return
+                with self._fblock:  # not while the children's work is being taken over
+                    if self._out == 0 and not any(t.is_alive() for t in self._workers):
+                        self._closing = True  # a child that exits now is no failure
+                        break
+            self._signal_children()
+            # the walk that follows is not part of the fill: its time, the "complete" line
+            # (wait_fill) and stop() (the main thread, at app quit) do not include it
+            self.finished_at = time.monotonic()
+            self._sweeping = True
+            self.state = "done"
+            self._filled.set()
             if self.fetched_objects:
                 self._evict()
-            self.finished_at = time.monotonic()
-            self.state = "done"
         except Exception as e:  # the fill is best effort: reads go on straight to S3
             self.error = e
             self.state = "failed"
@@ -1324,19 +1867,30 @@ class Mirror:
             self._gate.set()
             if self.finished_at is None:
                 self.finished_at = time.monotonic()
+            self._signal_children()
+            self._reap_children(1.0)
+            self._filled.set()
             self._done.set()
             with _registry_lock:
                 _running.discard(self)
 
     def _evict(self):
+        """One eviction sweep, in a child process (a thread of this process when the interpreter
+        is missing, a child does not start, or NGFF_CACHE_FILL_PROCS=0); the caller is a thread
+        that may block until it is over."""
         try:
-            self.evicted = evict(self.store.cache_root)
+            report = None
+            if self.procs > 0:
+                report = _Sweep(self.store.cache_root, max_bytes(), max_days()).run()
+            if report is None:
+                report = run_sweep(self.store.cache_root)
+            self.evicted = report
         except Exception as e:
             self.last_error = f"eviction: {type(e).__name__}: {e}"
 
     def _evict_at_start(self):
-        """Old data goes at open too, but off the fill's path and at most once per
-        EVICT_INTERVAL (a walk of a large shared folder is not free)."""
+        """Old data goes at open too, but off the fill's path and not more often than
+        _evict_due says (a walk of a large shared folder is not free)."""
         if not self.store.readonly and _evict_due(self.store.cache_root, EVICT_INTERVAL):
             self._evict()
 
@@ -1348,12 +1902,13 @@ class Mirror:
         groups = {}
         planner = self.planner
         cached = []
+        look = not self._use_children  # the children skip what is there; no lstat per key here
         for key, size in pairs:
             if self._stop.is_set():
                 return
             if not safe_key(key):
                 continue
-            cached.append((key, size, store.cached_ok(key, size)))
+            cached.append((key, size, look and store.cached_ok(key, size)))
         with self._plock:
             todo = []
             for key, size, ok in cached:
@@ -1378,6 +1933,33 @@ class Mirror:
                 for key, size in items:
                     dq.append(key)
                     self._pending[key] = size
+        self._reorder()
+        with self._qcond:
+            self._qcond.notify_all()
+
+    def _ingest_batch(self, group, keys, sizes):
+        """Queue objects of one planner group that a fill child has already checked and placed
+        (nothing is looked at per key here: the parent's share of a listing is a few dict
+        updates per page). keys that are known already are skipped."""
+        if not keys or self._stop.is_set():
+            return
+        with self._plock:
+            known = self._known
+            if not known.keys().isdisjoint(keys):
+                pairs = [(k, n) for k, n in zip(keys, sizes, strict=False) if k not in known]
+                if not pairs:
+                    return
+                keys = [k for k, _ in pairs]
+                sizes = [n for _, n in pairs]
+            known.update({k: [n, False] for k, n in zip(keys, sizes, strict=False)})
+            self._counts[1] += len(keys)
+            self._counts[3] += sum(n or 0 for n in sizes)
+        with self._qlock:
+            dq = self._groups.get(group)
+            if dq is None:
+                dq = self._groups[group] = deque()
+            dq.extend(keys)
+            self._pending.update(zip(keys, sizes, strict=False))
         self._reorder()
         with self._qcond:
             self._qcond.notify_all()
@@ -1469,6 +2051,316 @@ class Mirror:
         for t in self._workers:
             t.start()
 
+    # -- the fill children -----------------------------------------------------
+
+    def _start_fill(self):
+        """Start the fill: in child processes, or (NGFF_CACHE_FILL_PROCS=0, or a child that does
+        not start) in this process, with the reason in fill_note."""
+        if self.procs > 0:
+            if self._spawn_children():
+                self._use_children = True
+                feeder = threading.Thread(target=self._feed, name="ngff-fill-feed", daemon=True)
+                self._workers = [feeder]
+                feeder.start()
+                if any(c.dead for c in list(self._children)):
+                    # one died after its hello, before the flag above: _child_gone did nothing
+                    self._fall_back("a fill process exited")
+                return
+        else:
+            self.fill_note = "NGFF_CACHE_FILL_PROCS=0: the fill runs in this process"
+        self._start_workers()
+
+    def _spawn_children(self):
+        """Start the children; True when every one has said hello. Otherwise nothing is left
+        running and fill_note says why."""
+        store = self.store
+        python = _fill_python()
+        script = _worker_script()
+        if python is None or not os.path.isfile(script):
+            self.fill_note = "no Python interpreter for the fill processes; filling in this process"
+            return False
+        n = max(1, min(self.procs, self.connections))
+        header = {
+            "endpoint": store.client.endpoint,
+            "region": store.client.region,
+            "bucket": store.bucket,
+            "base": store.base,
+            "cache_root": store.cache_root,
+            "threads": -(-self.connections // n),
+            "list_threads": -(-LIST_WORKERS // n),
+            "timeout": store.client.timeout,
+        }
+        rule = getattr(self.planner, "group_rule", None)
+        if rule is not None:  # the child places every listed key itself
+            try:
+                header["group_rule"] = rule()
+            except Exception:
+                pass
+        creds = store.client.credentials
+        header.update(
+            access_key=creds.access_key,
+            secret_key=creds.secret_key,
+            session_token=creds.session_token,
+        )
+        # The credentials go through the child's stdin and nowhere else.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        children = []
+        try:
+            store._ensure_dir(store.base)
+            for i in range(n):
+                proc = subprocess.Popen(
+                    [python, "-I", script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=flags,
+                )
+                child = _FillChild(self, i, proc, header["threads"])
+                children.append(child)
+                child.reader.start()
+                if not child.send(json.dumps(header) + "\n"):
+                    raise RuntimeError("a fill process closed its input")
+            deadline = time.monotonic() + HELLO_TIMEOUT
+            for child in children:
+                if not child.hello.wait(max(0.0, deadline - time.monotonic())) or child.dead:
+                    raise RuntimeError("a fill process did not start")
+        except Exception as e:
+            for child in children:
+                child.detached = True
+                child.request_stop()
+            for child in children:
+                child.reap(0.0)
+            self.fill_note = (
+                f"fill processes not started ({type(e).__name__}: {e}); filling in this process"
+            )
+            return False
+        finally:
+            del header, creds
+        self._children = children
+        return True
+
+    def _etag_of(self, key):
+        got = self._fresh.get(key)
+        if got is None and self._old is not None:
+            got = self._old.get(key)
+        return got[1] if got else ""
+
+    def _feed(self):
+        """Child mode: keep each child's window of objects full, in the planner's order (the
+        parent keeps the order; a child takes what it is sent in turn). A child gets what it
+        lacks in one write."""
+        while not self._stop.is_set() and not self._abort and self._use_children:
+            if not self._gate.is_set():  # wait for the first pages of the listing
+                self._gate.wait(0.05)
+                continue
+            self._update_caps()
+            over = self._listing_over.is_set()
+            if self._later:
+                self._retry_later()
+            inflight = self.store._inflight
+            sent = empty = False
+            for child in sorted(
+                (c for c in self._children if not c.dead), key=_FillChild.outstanding
+            ):
+                batch = []
+                room = child.window - child.outstanding()
+                while room > 0:
+                    key, size = self._next()
+                    if key is None:
+                        empty = True
+                        break
+                    if key in inflight:  # the viewer has fetched it and writes it when it is idle
+                        self._later.append(
+                            (key, size)
+                        )  # (one download is enough): look again later
+                        continue
+                    if "\n" in key:  # a line cannot hold it
+                        with self._outcond:
+                            self.failed += 1
+                            self.last_error = (
+                                f"s3://{self.store.bucket}/{key!r}: a key with a newline"
+                            )
+                        continue
+                    batch.append((key, size))
+                    room -= 1
+                if batch and self._send_objects(child, batch):
+                    sent = True
+                if empty:
+                    break
+            if empty and over and not self._later:
+                return
+            if not sent:
+                with self._qcond:
+                    self._qcond.wait(self._feed_wait())
+
+    def _retry_later(self):
+        """Objects the viewer was fetching when their turn came: those whose fetch is over (the
+        file is written, so a child finds it and fetches nothing, or the write was dropped and
+        the child fetches it) are queued again, first."""
+        later, self._later = self._later, []
+        inflight = self.store._inflight
+        for key, size in later:
+            if key in inflight:
+                self._later.append((key, size))
+            else:
+                self._requeue(key, size)
+
+    def _feed_wait(self):
+        if FILL_CHILD_BUSY_CAP is None or self.store._fg_active > 0:
+            return 0.05
+        left = FILL_HOLD_OFF - (time.monotonic() - self.store._fg_last_end)
+        return max(0.001, min(0.05, left)) if left > 0 else 0.05
+
+    def _send_objects(self, child, batch):
+        """Send objects [(key, size)] to a child in one write; False when the child could not
+        take them (they are queued again)."""
+        with self._outcond:
+            self._out += len(batch)
+        child.add(batch)
+        text = "".join(
+            f"I {-1 if size is None else size} {self._etag_of(key)} {key}\n" for key, size in batch
+        )
+        if child.send(text):
+            return True
+        child.discard(batch)
+        with self._outcond:
+            self._out -= len(batch)
+            self._outcond.notify_all()
+        for key, size in batch:
+            self._requeue(key, size)
+        return False
+
+    def _requeue(self, key, size):
+        with self._qlock:
+            self._pending[key] = size
+            self._boosted.append(key)
+        with self._qcond:
+            self._qcond.notify_all()
+
+    def _update_caps(self):
+        """Tell each child how many requests it may have in progress (FILL_CHILD_BUSY_CAP while
+        the viewer is reading, else all its threads)."""
+        cap = FILL_CHILD_BUSY_CAP
+        if cap is None:
+            return
+        busy = self._viewer_busy()
+        children = [c for c in self._children if not c.dead]
+        for child in children:
+            want = child.threads
+            if busy:
+                want = min(child.threads, -(-cap // len(children)))
+            if want != child.cap and child.send(f"C {want}\n"):
+                child.cap = want
+
+    def _child_done(self, child, items):
+        """The objects a child has put in the mirror: [[key, nbytes, fetched], ...] (an E line),
+        counted in one go."""
+        got = child.take([item[0] for item in items])
+        if not got:
+            return
+        if len(got) != len(items):  # some were not sent to this child (or twice)
+            keys = {k for k, _ in got}
+            items = [item for item in items if item[0] in keys]
+        with self._outcond:
+            counts, known = self._counts, self._known
+            fetched_any = False
+            for key, nbytes, fetched in items:
+                counts[0] += 1
+                counts[2] += nbytes
+                k = known.get(key)
+                if k is not None:
+                    k[1] = True
+                if fetched:
+                    self.fetched_bytes += nbytes
+                    self.fetched_objects += 1
+                    fetched_any = True
+                else:  # it was on disk already
+                    self.initial_objects += 1
+            if fetched_any and self.first_fetch_at is None:
+                self.first_fetch_at = time.monotonic()
+            self._out -= len(items)
+            self._outcond.notify_all()
+        with self._qcond:
+            self._qcond.notify_all()
+
+    def _child_report(self, child, tag, rest):
+        """One answer of a child about an object that is not simply done (G, M or F)."""
+        if tag == "F":
+            key, text = json.loads(rest)
+        elif tag == "M":
+            nbytes, key = rest.split(" ", 1)
+        else:  # G
+            key = rest
+        if not child.take([key]):
+            return
+        if tag == "M":  # fetched but not written (disk full, no permission): as in this
+            self.store._write_error()  # process it counts as done, and is read from S3 each time
+            self._finish(key, int(nbytes), None, True)
+        elif tag == "G":
+            self._finish(key, None, None, False)
+        else:
+            self._finish(key, None, text, False)
+        with self._qcond:
+            self._qcond.notify_all()
+
+    def _lister_page(self, child, prefix, batches, common):
+        lister = self._lister
+        if lister is not None:
+            lister.on_page(prefix, batches, common)
+
+    def _lister_done(self, child, prefix, error_text):
+        lister = self._lister
+        if lister is not None:
+            lister.on_done(prefix, error_text)
+
+    def _note_cpu(self, cpu):
+        self.child_cpu.append(cpu)
+
+    def _child_gone(self, child):
+        """A child's pipe closed. When nobody asked for that, the rest is done in this process."""
+        if not (self._closing or child.detached):
+            self._fall_back("a fill process exited")
+
+    def _fall_back(self, why):
+        """A child is gone while the fill runs: stop the others, queue again what they were
+        sent, and do the rest of the fill and the listing in this process."""
+        with self._fblock:
+            if not self._use_children or self._closing:
+                return
+            self.fill_note = f"{why}; the rest of the fill runs in this process"
+            children, self._children = self._children, []
+            lost = []
+            for child in children:
+                lost.extend(child.detach())
+            later, self._later = self._later, []  # not out of this process's hands: not in _out
+            for key, size in lost + later:
+                self._requeue(key, size)
+            if self._lister is not None:
+                self._lister.fail_over()
+            if not self._stop.is_set():
+                self._start_workers()  # before the objects count as out of the children's hands
+            with self._outcond:
+                self._out -= len(lost)
+                self._outcond.notify_all()
+            self._use_children = False  # the feeder ends
+        for child in children:
+            child.reap(1.0)
+
+    def _signal_children(self):
+        """Tell every child to stop (never blocks)."""
+        self._closing = True
+        for child in list(self._children):
+            child.request_stop()
+
+    def _reap_children(self, budget):
+        """Wait up to budget s for the children to exit, then terminate and kill them."""
+        children, self._children = list(self._children), []
+        deadline = time.monotonic() + budget
+        for child in children:
+            child.reap(deadline - time.monotonic())
+
     def _work(self):
         store = self.store
         client = store.fill_client(self.connections)
@@ -1477,7 +2369,7 @@ class Mirror:
                 self._gate.wait(0.05)
                 continue
             if not self._take_slot():  # the foreground has these connections right now
-                time.sleep(0.005)
+                self._wait_slot()
                 continue
             try:
                 over = self._listing_over.is_set()
@@ -1503,8 +2395,9 @@ class Mirror:
                             self._out -= 1
                             self._outcond.notify_all()
             finally:
-                with self._alock:
+                with self._slotcond:
                     self._active -= 1
+                    self._slotcond.notify()
 
     def _done_callback(self, key):
         called = []
@@ -1513,48 +2406,106 @@ class Mirror:
             if called:
                 return
             called.append(1)
-            with self._outcond:
-                if error is not None:
-                    self.failed += 1
-                    self.last_error = f"{type(error).__name__}: {error}"
-                elif nbytes is None:
-                    self.failed += 1
-                    self.last_error = f"s3://{self.store.bucket}/{key}: gone since the listing"
-                else:
-                    self._counts[0] += 1
-                    self._counts[2] += nbytes
-                    known = self._known.get(key)
-                    if known is not None:
-                        known[1] = True
-                    if fetched:
-                        self.fetched_bytes += nbytes
-                        self.fetched_objects += 1
-                        if self.first_fetch_at is None:
-                            self.first_fetch_at = time.monotonic()
-                self._out -= 1
-                self._outcond.notify_all()
+            self._finish(key, nbytes, error, fetched)
 
         return done
 
-    def _take_slot(self):
-        """True (and a fill request is counted) when one may start. While the viewer is reading
-        (a foreground read in progress or waiting for a pool slot, and FILL_HOLD_OFF s after the
-        last one) at most FILL_BUSY_CAP fill requests are in progress, so the fill leaves the wire
-        to the viewer; when the viewer is idle the fill has every one of its connections."""
+    def _finish(self, key, nbytes, error, fetched):
+        """One object is over: counted, or failed (error), or gone (nbytes None)."""
+        with self._outcond:
+            if error is not None:
+                self.failed += 1
+                self.last_error = (
+                    error if isinstance(error, str) else f"{type(error).__name__}: {error}"
+                )
+            elif nbytes is None:
+                self.failed += 1
+                self.last_error = f"s3://{self.store.bucket}/{key}: gone since the listing"
+            else:
+                self._counts[0] += 1
+                self._counts[2] += nbytes
+                known = self._known.get(key)
+                if known is not None:
+                    known[1] = True
+                if fetched:
+                    self.fetched_bytes += nbytes
+                    self.fetched_objects += 1
+                    if self.first_fetch_at is None:
+                        self.first_fetch_at = time.monotonic()
+            self._out -= 1
+            self._outcond.notify_all()
+
+    def _viewer_busy(self):
+        """True while a foreground read is in progress or waiting for a pool slot, and
+        FILL_HOLD_OFF s after the last one."""
         store = self.store
-        busy = (
+        return (
             store._fg_active > 0
             or store.client.waiting > 0
             or time.monotonic() - store._fg_last_end < FILL_HOLD_OFF
         )
-        limit = min(self.connections, FILL_BUSY_CAP) if busy else self.connections
+
+    def _slot_limit(self):
+        return min(self.connections, FILL_BUSY_CAP) if self._viewer_busy() else self.connections
+
+    def _take_slot(self):
+        """True (and a fill request is counted) when one may start. While the viewer is reading
+        (see _viewer_busy) at most FILL_BUSY_CAP fill requests are in progress, so the fill leaves
+        the wire to the viewer; when the viewer is idle the fill has every one of its
+        connections."""
+        limit = self._slot_limit()
         with self._alock:
             if self._active < limit:
                 self._active += 1
                 return True
         return False
 
+    def _wait_slot(self):
+        """Wait (in-process engine) until a slot may be free: a request ends (notify), the
+        viewer's read ends (notify from MirrorStore._leave_fg), or its hold-off runs out (the
+        timeout). Only a viewer waiting for a pool slot, which nothing signals, is polled."""
+        store = self.store
+        with self._slotcond:
+            if self._active < self._slot_limit():
+                return
+            if store._fg_active > 0:  # _leave_fg wakes us
+                timeout = 1.0
+            elif store.client.waiting > 0:
+                timeout = 0.05
+            else:  # the hold-off after the last read
+                timeout = max(
+                    0.001, min(0.05, FILL_HOLD_OFF - (time.monotonic() - store._fg_last_end))
+                )
+            self._slotcond.wait(timeout)
+
+    def _fg_changed(self):
+        """The viewer started or ended a read (MirrorStore calls this)."""
+        with self._slotcond:
+            self._slotcond.notify_all()
+        if self._use_children and FILL_CHILD_BUSY_CAP is not None:
+            with self._qcond:
+                self._qcond.notify_all()
+
     # -- the listing -----------------------------------------------------------
+
+    def _shown_prefix(self, arrays):
+        """The key prefix (with a trailing "/") of the time point on screen, when the planner can
+        name one under one of the arrays (chunk keys with "/" as separator and time first); else
+        None. It is listed first, so the fill starts on what the viewer plays."""
+        shown = getattr(self.planner, "shown_prefix", None)
+        if shown is None:
+            return None
+        try:
+            prefix = shown()
+        except Exception:
+            return None
+        if (
+            prefix
+            and prefix.endswith("/")
+            and any(prefix.startswith(a) and prefix != a for a in arrays)
+        ):
+            return prefix
+        return None
 
     def _array_prefixes(self):
         """Key prefixes (with a trailing "/") of the arrays the planner knows, on-screen level
@@ -1590,13 +2541,20 @@ class _Lister:
 
     def __init__(self, mirror, old, entries):
         self.m = mirror
+        self.remote = mirror._use_children  # the fill children list (else threads of this process)
+        self.sent = {}  # prefix -> delimiter of the tasks a child is listing now
+        self.firsts = set()  # prefixes whose first page has been delivered
+        self.rr = 0
         self.old = old  # the persisted manifest's entries, or None (cold)
         self.entries = entries  # key -> (size, etag) of the fresh listing
         self.rs = mirror.root + "/" if mirror.root else ""
         arrays = mirror._array_prefixes()
         self.skip = set(arrays)
+        shown = mirror._shown_prefix(arrays) if old is None else None
         self.tasks = deque(
-            [(self.rs, "/")] + [(a, None) for a in arrays] if arrays else [(self.rs, None)]
+            [(self.rs, "/")] + ([(shown, None)] if shown else []) + [(a, None) for a in arrays]
+            if arrays
+            else [(self.rs, None)]
         )
         self.queued = {t[0] for t in self.tasks}
         self.first_left = len(self.tasks)
@@ -1608,22 +2566,85 @@ class _Lister:
         self.n = min(LIST_WORKERS, max(1, len(self.tasks))) if arrays else 1
 
     def start(self):
-        self.threads = [
-            threading.Thread(target=self._loop, name=f"ngff-list-{i}", daemon=True)
-            for i in range(self.n)
-        ]
-        for t in self.threads:
+        if self.remote:
+            self._dispatch()
+        else:
+            self._start_local()
+
+    def _start_local(self):
+        with self.cond:
+            if self.threads:  # fail_over and start() can both come here
+                return
+            self.threads = threads = [
+                threading.Thread(target=self._loop, name=f"ngff-list-{i}", daemon=True)
+                for i in range(self.n)
+            ]
+        for t in threads:
             t.start()
 
     def join(self):
         """Wait for every task; raises the first listing error."""
-        for t in self.threads:
+        with self.cond:
+            while (
+                (self.tasks or self.active > 0) and self.error is None and not self.m._stop.is_set()
+            ):
+                self.cond.wait(0.05)
+        for t in list(self.threads):
             while t.is_alive():
                 t.join(0.05)
                 if self.m._stop.is_set():
                     return
         if self.error is not None:
             raise self.error
+
+    # -- listing in the fill children ---------------------------------------------
+
+    def _dispatch(self):
+        """Send every waiting task to a fill child, round robin, in order."""
+        sends = []
+        with self.cond:
+            children = [c for c in self.m._children if not c.dead]
+            while self.remote and self.tasks and children:
+                prefix, delimiter = self.tasks.popleft()
+                child = children[self.rr % len(children)]
+                self.rr += 1
+                self.sent[prefix] = delimiter
+                self.active += 1
+                sends.append((child, prefix, delimiter))
+        for child, prefix, delimiter in sends:
+            child.send(f"L {'/' if delimiter else '-'} {prefix}\n")  # a dead child: fail_over
+
+    def on_page(self, prefix, batches, common):
+        """One listing page from a child: batches of keys it has checked (and placed)."""
+        with self.cond:
+            if prefix not in self.sent:  # a task this process took back
+                return
+        self._deliver(prefix, None, common, batches)
+
+    def on_done(self, prefix, error_text):
+        """A child finished (or failed) a task."""
+        with self.cond:
+            if prefix not in self.sent:  # a task this process took back
+                return
+            del self.sent[prefix]
+            self.active -= 1
+            if error_text is not None and self.error is None:
+                self.error = _child_error(error_text)
+            self.cond.notify_all()
+
+    def fail_over(self):
+        """The children are gone: the tasks they had are listed again on threads of this
+        process (keys already delivered are skipped by _page)."""
+        with self.cond:
+            if not self.remote:
+                return
+            self.remote = False
+            for prefix, delimiter in self.sent.items():
+                self.tasks.appendleft((prefix, delimiter))
+            self.active -= len(self.sent)
+            self.sent = {}
+            self.cond.notify_all()
+        self._start_local()
 
     def _loop(self):
         m = self.m
@@ -1654,26 +2675,37 @@ class _Lister:
     def _run_task(self, prefix, delimiter):
         m = self.m
         client = m.store.list_client()
-        first = True
         for objects, common in client.list_pages(m.store.bucket, prefix, delimiter):
             if m._stop.is_set() or self.error is not None:
                 return
+            self._deliver(prefix, objects, common)
+
+    def _deliver(self, prefix, objects, common, batches=None):
+        """One page of a task (from a thread of this process: objects, or from a child:
+        batches): its keys go to the queue, its sub-folders become tasks, and the gate opens
+        when every task has delivered its first page."""
+        m = self.m
+        if batches is not None:
+            self._page_batches(batches)
+        else:
             self._page(objects)
-            with self.cond:
-                for cp in common:
-                    if cp not in self.skip and cp not in self.queued:
-                        self.queued.add(cp)
-                        # a folder above known arrays (a series folder: 0/ over 0/0, 0/1, ...)
-                        # is listed with the delimiter, so no key is listed twice
-                        above = any(a.startswith(cp) for a in self.skip)
-                        self.tasks.append((cp, "/" if above else None))
-                        self.first_left += 1
-                if first:
-                    first = False
-                    self.first_left -= 1
-                    if self.first_left <= 0:
-                        m._gate.set()
-                self.cond.notify_all()
+        with self.cond:
+            for cp in common:
+                if cp not in self.skip and cp not in self.queued:
+                    self.queued.add(cp)
+                    # a folder above known arrays (a series folder: 0/ over 0/0, 0/1, ...)
+                    # is listed with the delimiter, so no key is listed twice
+                    above = any(a.startswith(cp) for a in self.skip)
+                    self.tasks.append((cp, "/" if above else None))
+                    self.first_left += 1
+            if prefix not in self.firsts:
+                self.firsts.add(prefix)
+                self.first_left -= 1
+                if self.first_left <= 0:
+                    m._gate.set()
+            self.cond.notify_all()
+        if self.remote:
+            self._dispatch()
 
     def _page(self, objects):
         m, old, rs = self.m, self.old, self.rs
@@ -1698,16 +2730,56 @@ class _Lister:
         if added:
             m._ingest_new(added)
 
+    def _page_batches(self, batches):
+        """The batches of one page from a child (see fillworker.py, B lines). A key is in the
+        manifest once, however many listing tasks return it (the shown time point is listed first
+        and again with its array); only the new ones are queued."""
+        m, old = self.m, self.old
+        for batch in batches:
+            keys, sizes, etags = batch["k"], batch["s"], batch["e"]
+            if "g" in batch:
+                group = batch["g"]
+                if isinstance(group, list):
+                    group = tuple(group)
+            else:
+                group = _UNPLACED  # the planner has no rule: place the keys here
+            with self.elock:
+                entries = self.entries
+                if not entries.keys().isdisjoint(keys):
+                    new = [i for i, k in enumerate(keys) if k not in entries]
+                    keys = [keys[i] for i in new]
+                    sizes = [sizes[i] for i in new]
+                    etags = [etags[i] for i in new]
+                entries.update(zip(keys, zip(sizes, etags, strict=False), strict=False))
+            if not keys or group == "x":  # nothing new, or keys that are not safe: listed only
+                continue
+            if old is not None:
+                added, changed = [], []
+                for i, key in enumerate(keys):
+                    was = old.get(key)
+                    if was is None:
+                        added.append(i)
+                    elif was != (sizes[i], etags[i]):
+                        changed.append((key, sizes[i]))
+                if changed:
+                    m._ingest_changed(changed)
+                keys, sizes = [keys[i] for i in added], [sizes[i] for i in added]
+            if group is _UNPLACED:
+                m._ingest_new(list(zip(keys, sizes, strict=False)))
+            else:
+                m._ingest_batch(group, keys, sizes)
 
-def start_mirror(target, root_key=None, planner=None, connections=None):
+
+def start_mirror(target, root_key=None, planner=None, connections=None, procs=None):
     """Start filling the mirror of one store root; returns the Mirror, or None when the target
     is not mirrored (a local path, the cache is off, or the cache is read-only for this user).
 
     target is an s3:// URL (root_key defaults to its key) or a MirrorStore (root_key is then the
     bucket key of the store root, "" for the whole bucket). planner: fill.NGFFPlanner or any
     object with group(key), rank(group) and subscribe(callback) (and, optionally,
-    list_prefixes()); None fills in manifest order. The listing and the fetching run on the
-    mirror's own threads: this call returns at once.
+    list_prefixes()); None fills in manifest order. The listing and the fetching run in the
+    mirror's child processes (procs of them, NGFF_CACHE_FILL_PROCS by default; 0: threads of this
+    process) and its own threads: this call returns at once.
     """
     from . import storage
 
@@ -1720,7 +2792,7 @@ def start_mirror(target, root_key=None, planner=None, connections=None):
     if not isinstance(store, MirrorStore) or store.readonly:
         return None
     root = (root_key or "").strip("/")
-    return Mirror(store, root, planner, connections).start()
+    return Mirror(store, root, planner, connections, procs).start()
 
 
 # ---------------------------------------------------------------------------
@@ -1742,6 +2814,13 @@ def _scandir(path):
             return list(it)
     except OSError:
         return []
+
+
+def usage(st):
+    """Bytes a file really takes on disk (st_blocks * 512; st_size where the system has no
+    st_blocks). Block granularity makes this more than st_size for small files on GPFS."""
+    blocks = getattr(st, "st_blocks", None)
+    return st.st_size if blocks is None else blocks * 512
 
 
 def _walk_files(top):
@@ -1810,11 +2889,24 @@ def _prune(path, stop):
         path = os.path.dirname(path)
 
 
+def _owner(roots, key):
+    """The store whose root covers key: the longest root that is a folder above it (or ""),
+    found by looking up each folder above the key instead of trying every store."""
+    i = key.rfind("/")
+    while i > 0:
+        s = roots.get(key[:i])
+        if s is not None:
+            return s
+        i = key.rfind("/", 0, i)
+    return roots.get("")
+
+
 _evict_lock = threading.Lock()
 
 
-def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
-    """Dispose of old data under cache_root; returns a dict describing what went.
+def evict(cache_root, limit_bytes=None, limit_days=None, now=None, cancel=None):
+    """Dispose of old data under cache_root; returns a dict describing what went. Sizes (the cap,
+    bytes_freed, bytes_left) are real usage, st_blocks * 512 (see usage()).
 
     Only what the cache owns is walked: the <host>/<bucket> folders that have book-keeping in
     BOOK/stores/<host>/<bucket>, and BOOK itself; anything else in cache_root is never touched.
@@ -1825,6 +2917,10 @@ def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
     less than 30 minutes old (another process may have it open), is never removed. Only regular
     files below cache_root are touched; no symlink is followed; a file or folder that another
     process removed meanwhile is skipped.
+
+    cancel: a callable that says True when the sweep should stop. It is asked at every file and
+    before every store is removed; a cancelled sweep removes no store by size or age (its totals
+    are incomplete) and returns report["cancelled"] = True.
     """
     limit_bytes = max_bytes() if limit_bytes is None else limit_bytes
     max_age = (max_days() if limit_days is None else limit_days) * 86400.0
@@ -1833,11 +2929,9 @@ def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
     report = {"stores": [], "orphans": 0, "temps": 0, "bytes_freed": 0, "bytes_left": 0}
     with _evict_lock:
         stores = _read_stores(cache_root)
-        by_bucket = collections.defaultdict(list)
+        by_bucket = collections.defaultdict(dict)  # (host, bucket) -> {store root: store}
         for s in stores:
-            by_bucket[(s.host, s.bucket)].append(s)
-        for lst in by_bucket.values():
-            lst.sort(key=lambda s: -len(s.root))
+            by_bucket[(s.host, s.bucket)][s.root] = s
         unowned_size = 0
         for host in _scandir(cache_root):
             if host.name == BOOK or not _plain_dir(host):
@@ -1849,35 +2943,36 @@ def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
                     os.path.join(cache_root, BOOK, "stores", host.name, bucket.name)
                 ):
                     continue
+                roots = by_bucket.get((host.name, bucket.name), {})
                 for path, rel, st in _walk_files(bucket.path):
+                    if cancel is not None and cancel():
+                        report["cancelled"] = True
+                        return report
                     if TMP_MARK in os.path.basename(path):
                         if now - st.st_mtime > TMP_MAX_AGE and _unlink(path):
                             report["temps"] += 1
-                            report["bytes_freed"] += st.st_size
+                            report["bytes_freed"] += usage(st)
                             _prune(os.path.dirname(path), bucket.path)
                         continue
-                    owner = next(
-                        (
-                            s
-                            for s in by_bucket.get((host.name, bucket.name), ())
-                            if _covers(s.root, rel)
-                        ),
-                        None,
-                    )
+                    owner = _owner(roots, rel)
                     if owner is not None:
-                        owner.size += st.st_size
-                        owner.files.append((path, st.st_size))
+                        used_bytes = usage(st)
+                        owner.size += used_bytes
+                        owner.files.append((path, used_bytes))
                     elif (
                         now - st.st_mtime > max_age
                         and not _is_open(cache_root, host.name, bucket.name, rel)
                         and _unlink(path)
                     ):
                         report["orphans"] += 1
-                        report["bytes_freed"] += st.st_size
+                        report["bytes_freed"] += usage(st)
                         _prune(os.path.dirname(path), bucket.path)
                     else:
-                        unowned_size += st.st_size
+                        unowned_size += usage(st)
         for path, _rel, st in _walk_files(os.path.join(cache_root, BOOK)):
+            if cancel is not None and cancel():
+                report["cancelled"] = True
+                return report
             if (
                 TMP_MARK in os.path.basename(path)
                 and now - st.st_mtime > TMP_MAX_AGE
@@ -1895,6 +2990,9 @@ def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
             key=lambda s: s.used,
         )
         for s in candidates:
+            if cancel is not None and cancel():
+                report["cancelled"] = True
+                break
             try:  # another process may have opened it since the walk began
                 s.used = max(s.used, os.lstat(os.path.join(s.book, "used")).st_mtime)
             except OSError:
@@ -1910,17 +3008,59 @@ def evict(cache_root, limit_bytes=None, limit_days=None, now=None):
     return report
 
 
+def _evict_book(cache_root):
+    return os.path.join(cache_root, BOOK, "evicted")
+
+
+def _last_sweep_seconds(path):
+    """How long the last finished sweep took (0.0 when the file says nothing)."""
+    try:
+        with open(path, "rb") as f:
+            seconds = float(json.loads(f.read(4096))["seconds"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+    return seconds if 0.0 <= seconds < 1e7 else 0.0
+
+
 def _evict_due(cache_root, interval):
     """True (and the time is recorded for the other processes) when no eviction walk of this
-    folder started within the last interval seconds."""
-    path = os.path.join(cache_root, BOOK, "evicted")
+    folder started within the last max(interval, EVICT_SPACING x the last walk's duration)
+    seconds: a walk of a large cache takes minutes, and on a full cache it must not be started
+    again as soon as it ends. The duration is in the same book-keeping file (see run_sweep)."""
+    path = _evict_book(cache_root)
     try:
-        if time.time() - os.stat(path).st_mtime < interval:
+        age = time.time() - os.stat(path).st_mtime
+        if age < max(interval, EVICT_SPACING * _last_sweep_seconds(path)):
             return False
     except OSError:
         pass
     touch_file(path)
     return True
+
+
+def _record_sweep(cache_root, seconds):
+    """Write how long a sweep took into the shared book-keeping file (atomic, mode 0660, in the
+    2770 folder: any lab user can replace it). The file's mtime is then the end of the sweep."""
+    path = _evict_book(cache_root)
+    doc = {"seconds": round(seconds, 2), "at": round(time.time(), 1)}
+    try:
+        make_dirs(os.path.dirname(path))
+        write_atomic(path, json.dumps(doc).encode())
+    except OSError:
+        pass
+
+
+def run_sweep(cache_root, limit_bytes=None, limit_days=None, cancel=None):
+    """evict(), and the time it took recorded for _evict_due (unless it was cancelled). This is
+    what the eviction child runs; a thread of the viewer's process runs it only when there is
+    no interpreter for a child."""
+    t0 = time.monotonic()
+    report = evict(cache_root, limit_bytes, limit_days, cancel=cancel)
+    seconds = time.monotonic() - t0
+    report["seconds"] = round(seconds, 2)
+    if not report.get("cancelled"):
+        _record_sweep(cache_root, seconds)
+    return report
 
 
 def _unlink(path):
