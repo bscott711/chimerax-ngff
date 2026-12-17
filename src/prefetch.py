@@ -166,8 +166,9 @@ def make_stats(m, bins=10000):
 class Prefetcher:
     """Keeps the time points around the shown one in ChimeraX's data cache."""
 
-    def __init__(self, session, series, budget):
+    def __init__(self, session, series, budget, on_view=None):
         self.session = session
+        self.on_view = on_view  # called (level, t) when the shown level or time point changes
         self.series = list(series)  # one MapSeries per channel
         self.nt = len(self.series[0].maps)
         self.direction = schedule.Direction(self.nt)
@@ -305,6 +306,11 @@ class Prefetcher:
             self._requests[c] = (grid.level, step, region)
             total += size[0] * size[1] * size[2] * grid.value_type.itemsize
         self._frame_bytes = max(total, 1)
+        if self.on_view is not None and self._requests:
+            try:  # the scratch mirror fetches what is shown next first (cheap, thread-safe)
+                self.on_view(min(r[0] for r in self._requests.values()), t)
+            except Exception:
+                self.on_view = None
         big = self._frame_bytes // max(1, len(self._requests)) >= BIG_BLOCK_BYTES
         self._in_flight = IN_FLIGHT_BIG if big else IN_FLIGHT
         avail = available_bytes()
@@ -480,6 +486,9 @@ class Prefetcher:
                 if not self._failed:
                     self._failed = True
                     self.session.logger.warning(f"NGFF prefetch read failed: {error!r}")
+                # Look again in EMPTY_RETRY_S, not at once: a dead remote store would otherwise be
+                # retried in a tight loop (2000 failed reads a second in a test).
+                self._empty[key] = time.monotonic()
                 continue
             grid, origin, size, step = key
             if m is None:
@@ -568,13 +577,35 @@ def series_of(models):
     return [s for s in found if len(s.maps) > 1]
 
 
-def start(session, models):
-    """Prefetcher for the opened models, or None (no series, or prefetch turned off)."""
+def shown_view(models):
+    """(level, time point) of what the opened models show now: the finest level any shown volume
+    reads at its current step, and the time point of the first shown one; (0, 0) if unknown."""
+    from chimerax.map.volume import Volume
+
+    best = None
+    for m in models:
+        for v in m.all_models():
+            if not isinstance(v, Volume) or not v.display:
+                continue
+            try:
+                grid = block_request(v, v.region)[0]
+            except Exception:
+                continue
+            if best is None or grid.level < best[0]:
+                best = (grid.level, grid.t)
+    return best or (0, 0)
+
+
+def start(session, models, on_view=None):
+    """Prefetcher for the opened models, or None (no series, or prefetch turned off).
+
+    on_view(level, t), when given, is called on the main thread whenever the shown level or time
+    point changes (the S3 mirror's planner uses it to fetch what is needed next first)."""
     budget = budget_bytes()
     series = series_of(models)
     if budget <= 0 or not series:
         return None
-    prefetcher = Prefetcher(session, series, budget)
+    prefetcher = Prefetcher(session, series, budget, on_view)
     live = [p for p in getattr(session, "ngff_prefetchers", []) if not p.closed]
     session.ngff_prefetchers = live + [prefetcher]
     session.logger.info(f"Reading time points ahead in the background "

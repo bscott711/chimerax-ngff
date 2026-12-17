@@ -1,6 +1,7 @@
-"""Read local zarr v2 and v3 arrays with numpy and imagecodecs only.
+"""Read zarr v2 and v3 arrays with numpy and imagecodecs only.
 
 This module must not import chimerax: the portable tests run it outside ChimeraX.
+All bytes are read through storage.py, so a path is a local folder or an s3://bucket/key URL.
 
 Supported:
   zarr v2  .zarray, dimension_separator "." or "/", order C or F, compressor
@@ -25,6 +26,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from . import storage
+from .storage import StorageError
+
 
 class ZarrError(ValueError):
     """The store or array cannot be read by this reader."""
@@ -34,17 +38,43 @@ class ZarrError(ValueError):
 # Metadata files
 
 
-def load_json(path):
-    """Parsed JSON file, or None when the file does not exist."""
-    try:
-        with open(path, "rb") as f:
-            text = f.read()
-    except (FileNotFoundError, NotADirectoryError):
+def _sub(key, name):
+    """Key of name below the node at key ("" is the store root)."""
+    return key + "/" + name if key else name
+
+
+def _load(store, key):
+    """Parsed JSON object at key in store, or None when it does not exist."""
+    text = store.read(key)
+    if text is None:
         return None
     try:
         return json.loads(text)
     except ValueError as e:
-        raise ZarrError(f"{path}: invalid JSON ({e})") from None
+        raise ZarrError(f"{store.url(key)}: invalid JSON ({e})") from None
+
+
+def load_json(path):
+    """Parsed JSON file (a local path or s3:// URL), or None when the file does not exist."""
+    store, key = storage.resolve(path)
+    return _load(store, key)
+
+
+def _node_info(store, key):
+    where = store.url(key)
+    meta = _load(store, _sub(key, "zarr.json"))
+    if meta is not None:
+        if meta.get("zarr_format") != 3:
+            raise ZarrError(f"{where}/zarr.json: zarr_format is {meta.get('zarr_format')!r}, not 3")
+        return 3, meta.get("node_type"), meta
+    meta = _load(store, _sub(key, ".zarray"))
+    if meta is not None:
+        return 2, "array", meta
+    group = _load(store, _sub(key, ".zgroup"))
+    attrs_exist = store.exists(_sub(key, ".zattrs"))
+    if group is not None or attrs_exist:
+        return 2, "group", group or {}
+    return None, None, None
 
 
 def node_info(path):
@@ -53,27 +83,16 @@ def node_info(path):
     node_type is "array" or "group". For v2 groups the metadata is .zgroup
     (or {} when only .zattrs exists).
     """
-    meta = load_json(os.path.join(path, "zarr.json"))
-    if meta is not None:
-        if meta.get("zarr_format") != 3:
-            raise ZarrError(f"{path}/zarr.json: zarr_format is {meta.get('zarr_format')!r}, not 3")
-        return 3, meta.get("node_type"), meta
-    meta = load_json(os.path.join(path, ".zarray"))
-    if meta is not None:
-        return 2, "array", meta
-    group = load_json(os.path.join(path, ".zgroup"))
-    attrs_exist = os.path.exists(os.path.join(path, ".zattrs"))
-    if group is not None or attrs_exist:
-        return 2, "group", group or {}
-    return None, None, None
+    return _node_info(*storage.resolve(path))
 
 
 def read_attributes(path):
     """User attributes of a node: v3 zarr.json "attributes" or v2 .zattrs ({} if none)."""
-    meta = load_json(os.path.join(path, "zarr.json"))
+    store, key = storage.resolve(path)
+    meta = _load(store, _sub(key, "zarr.json"))
     if meta is not None:
         return meta.get("attributes") or {}
-    return load_json(os.path.join(path, ".zattrs")) or {}
+    return _load(store, _sub(key, ".zattrs")) or {}
 
 
 # ---------------------------------------------------------------------------
@@ -351,15 +370,19 @@ def parse_fill_value(value, dtype):
 
 
 class ZarrArray:
-    """A local zarr v2 or v3 array.
+    """A zarr v2 or v3 array in a local folder or at an s3:// URL.
 
     Attributes: path, zarr_format, shape, dtype (as stored, with byte order),
     chunks (the read unit: the inner chunk for sharded arrays), fill_value.
     """
 
     def __init__(self, path):
-        self.path = os.path.abspath(path)
-        fmt, kind, meta = node_info(self.path)
+        path = os.fspath(path)
+        self._local = not storage.is_url(path)
+        self.path = os.path.abspath(path) if self._local else storage.normalize(path)
+        # Resolved once; chunk reads below go straight to store.read(key).
+        self._store, self._prefix = storage.resolve(self.path)
+        fmt, kind, meta = _node_info(self._store, self._prefix)
         if kind != "array":
             raise ZarrError(f"{path}: not a zarr array")
         self.zarr_format = fmt
@@ -472,8 +495,13 @@ class ZarrArray:
     # -- chunk access -------------------------------------------------------
 
     def chunk_path(self, chunk_index):
-        """File holding a (storage) chunk: the shard file for sharded arrays."""
-        return os.path.join(self.path, self._key(chunk_index))
+        """File or URL holding a (storage) chunk: the shard for sharded arrays."""
+        rel = self._key(chunk_index)
+        return os.path.join(self.path, rel) if self._local else self.path + "/" + rel
+
+    def _skey(self, rel):
+        """Store key of rel, a key below this array."""
+        return self._prefix + "/" + rel if self._prefix else rel
 
     def _decode_v2(self, data, where):
         if self._decompress is not None:
@@ -487,34 +515,43 @@ class ZarrArray:
         """Decoded read unit (chunk or inner chunk) at index, or None when missing."""
         if self._shard is not None:
             return self._read_inner_chunk(index)
-        path = self.chunk_path(index)
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except FileNotFoundError:
+        rel = self._key(index)
+        data = self._store.read(self._skey(rel))  # the whole local hot path: one open + read
+        if data is None:
             return None
+        path = os.path.join(self.path, rel) if self._local else self.path + "/" + rel
         if self.zarr_format == 2:
             return self._decode_v2(data, path)
         return self._pipeline.decode(data, path)
 
-    def _shard_index(self, path):
-        """Shard index array (*per_shard, 2) of (offset, nbytes), or None if no shard file."""
+    def _shard_index(self, path, rel=None):
+        """Shard index array (*per_shard, 2) of (offset, nbytes), or None if no shard file.
+
+        path is the shard's chunk_path; rel its key below the array (taken from path if omitted).
+        """
         sh = self._shard
         with sh["lock"]:
             idx = sh["indexes"].get(path)
             if idx is not None:
                 sh["indexes"].move_to_end(path)
                 return idx
+        if rel is None:
+            rel = path[len(self.path) + 1:]
+        key = self._skey(rel)
         n = sh["index_nbytes"]
         try:
-            with open(path, "rb") as f:
-                if sh["location"] == "end":
-                    f.seek(-n, os.SEEK_END)
-                data = f.read(n)
-        except FileNotFoundError:
-            return None  # missing shards are not remembered: a writer may add them later
+            if sh["location"] == "end":
+                data = self._store.read_suffix(key, n)
+            else:
+                data = self._store.read_range(key, 0, n)
         except OSError as e:
             raise ZarrError(f"{path}: cannot read shard index ({e})") from None
+        except StorageError as e:
+            if not self._local:
+                raise
+            raise ZarrError(f"{path}: cannot read shard index ({e})") from None
+        if data is None:
+            return None  # missing shards are not remembered: a writer may add them later
         idx = sh["index"].decode(data, path + " (shard index)")
         with sh["lock"]:
             sh["indexes"][path] = idx
@@ -527,16 +564,22 @@ class ZarrArray:
         per = sh["per_shard"]
         shard = tuple(i // n for i, n in zip(index, per))
         inner = tuple(i % n for i, n in zip(index, per))
-        path = self.chunk_path(shard)
-        idx = self._shard_index(path)
+        rel = self._key(shard)
+        path = os.path.join(self.path, rel) if self._local else self.path + "/" + rel
+        idx = self._shard_index(path, rel)
         if idx is None:
             return None
         offset, nbytes = (int(v) for v in idx[inner])
         if offset == 2**64 - 1 and nbytes == 2**64 - 1:
             return None
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read(nbytes)
+        try:
+            data = self._store.read_range(self._skey(rel), offset, nbytes)
+        except StorageError:
+            if not self._local:
+                raise
+            data = b""  # a local file that ends before the chunk starts
+        if data is None:
+            raise ZarrError(f"{path}: shard disappeared while reading inner chunk {inner}")
         if len(data) != nbytes:
             raise ZarrError(f"{path}: inner chunk {inner} is truncated")
         return self._pipeline.decode(data, f"{path} inner chunk {inner}")
