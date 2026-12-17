@@ -193,8 +193,11 @@ class Worker:
     # -- the disk ------------------------------------------------------------------
 
     def ensure_dir(self, d):
-        """Make directory d (below the cache folder) with mode 2770, once; an existing one must be a real
-        directory, not a link (a write cannot be led out of the cache)."""
+        """Make directory d (below the cache folder) with mode 2770, once.
+
+        An existing one must be a real directory, not a link (a write cannot be led out of the
+        cache).
+        """
         if d in self.dirs:
             return
         if len(d) <= len(self.top):
