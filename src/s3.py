@@ -8,7 +8,10 @@ may not have). The client only reads: GET (whole, range, suffix), HEAD and ListO
 Environment (all optional):
   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN   credentials, else the shared
       credentials file ($AWS_SHARED_CREDENTIALS_FILE or ~/.aws/credentials, profile $AWS_PROFILE
-      or "default"), which must be mode 600
+      or "default"), which must be mode 600, else the lab-wide read-only file (see below)
+  CHIMERAX_NGFF_S3_SHARED_CREDENTIALS   the lab-wide read-only credentials file, section
+      [default] only, used when neither of the above gives credentials; mode 640 or stricter
+      (no group-write, no access for other); default DEFAULT_SHARED_CREDENTIALS, empty = off
   AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, endpoint_url in ~/.aws/config ($AWS_CONFIG_FILE)
   AWS_REGION, AWS_DEFAULT_REGION
   CHIMERAX_NGFF_S3_CONNECTIONS   pooled connections, default 16 (8 to 16 measured best)
@@ -37,6 +40,7 @@ DEFAULT_ENDPOINT = "https://endor.sdstate.edu:9000"
 DEFAULT_REGION = "us-east-1"
 DEFAULT_CONNECTIONS = 16
 DEFAULT_TIMEOUT = 20.0
+DEFAULT_SHARED_CREDENTIALS = "/home/SDSMT.LOCAL/bscott/opt/endor/endor-readonly.credentials"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 # Server-side trouble that may pass: retried (twice) with these pauses in seconds.
@@ -194,11 +198,62 @@ def _credentials_path(environ, home):
     )
 
 
-def load_credentials(environ=os.environ, home=None):
-    """Credentials from the environment, else the shared credentials file.
+def _read_profile(path, section):
+    """Credentials of [section] in the INI file at path (parser.read: a file it cannot open is
+    skipped), or None when there is no complete one. Raises StorageError on a parse error."""
+    parser = configparser.RawConfigParser(interpolation=None)
+    try:
+        parser.read(path)
+    except (configparser.Error, OSError, UnicodeDecodeError) as e:
+        raise StorageError(f"cannot read credentials file {path}: {type(e).__name__}") from None
+    return _profile_credentials(parser, section)
 
-    Raises StorageError (never quoting a secret) when there are none, or when the file is
-    readable by group or other.
+
+def _profile_credentials(parser, section):
+    if parser.has_section(section):
+        key = _strip(parser.get(section, "aws_access_key_id", fallback=None))
+        secret = _strip(parser.get(section, "aws_secret_access_key", fallback=None))
+        if key and secret:
+            return Credentials(
+                key, secret, _strip(parser.get(section, "aws_session_token", fallback=None))
+            )
+    return None
+
+
+def _shared_credentials_path(environ):
+    """The lab-wide read-only credentials file: the default, the variable's path, or "" (off)."""
+    path = environ.get("CHIMERAX_NGFF_S3_SHARED_CREDENTIALS")
+    return DEFAULT_SHARED_CREDENTIALS if path is None else path
+
+
+def _read_shared(path):
+    """(Credentials or None, state) of the lab file: [default] only, opened explicitly so that a
+    file the user may not read is told apart from a missing one."""
+    if not os.path.isfile(path):
+        return None, "not found"
+    if os.name != "nt" and os.stat(path).st_mode & 0o027:
+        raise StorageError(
+            f"shared credentials file {path} is writable by its group or readable by other "
+            f"users; run: chmod 640 {path}"
+        )
+    parser = configparser.RawConfigParser(interpolation=None)
+    try:
+        with open(path, encoding="utf-8") as f:
+            parser.read_file(f)
+    except PermissionError:
+        return None, "not readable"
+    except (configparser.Error, OSError, UnicodeDecodeError) as e:
+        raise StorageError(f"cannot read credentials file {path}: {type(e).__name__}") from None
+    creds = _profile_credentials(parser, "default")
+    return creds, ("ok" if creds else "no complete [default] profile")
+
+
+def load_credentials(environ=os.environ, home=None):
+    """Credentials from the environment, else the user's shared credentials file, else the
+    lab-wide read-only file (CHIMERAX_NGFF_S3_SHARED_CREDENTIALS).
+
+    Raises StorageError (never quoting a secret) when there are none, or when a file has the
+    wrong mode.
     """
     key = _strip(environ.get("AWS_ACCESS_KEY_ID"))
     secret = _strip(environ.get("AWS_SECRET_ACCESS_KEY"))
@@ -212,24 +267,20 @@ def load_credentials(environ=os.environ, home=None):
             raise StorageError(
                 f"credentials file {path} is readable by other users; run: chmod 600 {path}"
             )
-        parser = configparser.RawConfigParser(interpolation=None)
-        try:
-            parser.read(path)
-        except (configparser.Error, OSError, UnicodeDecodeError) as e:
-            raise StorageError(f"cannot read credentials file {path}: {type(e).__name__}") from None
-        if parser.has_section(profile):
-            key = _strip(parser.get(profile, "aws_access_key_id", fallback=None))
-            secret = _strip(parser.get(profile, "aws_secret_access_key", fallback=None))
-            if key and secret:
-                return Credentials(
-                    key,
-                    secret,
-                    _strip(parser.get(profile, "aws_session_token", fallback=None)),
-                )
+        creds = _read_profile(path, profile)
+        if creds:
+            return creds
+    shared = _shared_credentials_path(environ)
+    state = None
+    if shared:
+        creds, state = _read_shared(shared)
+        if creds:
+            return creds
     where = f"profile [{profile}] in {path}" if found else f"{path} (not found)"
+    lab = f", and for the lab file {shared} ({state})" if shared else ""
     raise StorageError(
         "no S3 credentials: looked for AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the "
-        f"environment and for {where}"
+        f"environment and for {where}{lab}"
     )
 
 

@@ -106,7 +106,13 @@ shown, prefetched and played like it. Reads only: nothing is written or deleted 
   `AWS_SESSION_TOKEN` if you have one) or else from the shared credentials file
   `~/.aws/credentials` (profile `AWS_PROFILE`, default `default`; `AWS_SHARED_CREDENTIALS_FILE`
   names another file). The file must be mode 600 (`chmod 600 ~/.aws/credentials`); one that other users can read is
-  refused. Credentials are never written to the log, to a session, to the mirror or to a file by this bundle. Start ChimeraX from a shell
+  refused. Failing both, the lab-wide read-only key file
+  `/home/SDSMT.LOCAL/bscott/opt/endor/endor-readonly.credentials` (mode 640, group `sg.argus`; section `[default]`)
+  is used, so every Argus user opens Endor stores with no setup; it is used only when neither the environment nor
+  `~/.aws/credentials` has credentials. `CHIMERAX_NGFF_S3_SHARED_CREDENTIALS` names another such file, and an empty
+  value turns it off. It may be group-readable but never world-readable or group-writable (otherwise it is refused);
+  a file you may not read counts as absent. It is managed by the endor-s3 repo. Like any key it is sent only as a SigV4
+  signature, never the secret, to whatever endpoint is configured. Credentials are never written to the log, to a session, to the mirror or to a file by this bundle. Start ChimeraX from a shell
   that has them (a desktop launcher does not see variables you set in a terminal).
 - **Endpoint and region**: `https://endor.sdstate.edu:9000` by default; `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`
   or `endpoint_url` in `~/.aws/config` override it (in that order). Requests are path-style
@@ -117,7 +123,8 @@ shown, prefetched and played like it. Reads only: nothing is written or deleted 
 - **Errors** are ChimeraX errors (`UserError`) whose text names `s3://bucket/key`, the endpoint host, the HTTP status
   and the S3 error code, never a header or a secret. For example `access refused, check credentials (HTTP 403
   SignatureDoesNotMatch; endpoint endor.sdstate.edu:9000)`, `no S3 credentials: looked for AWS_ACCESS_KEY_ID and
-  AWS_SECRET_ACCESS_KEY in the environment and for ~/.aws/credentials (not found)`, or a missing key or bucket.
+  AWS_SECRET_ACCESS_KEY in the environment and for ~/.aws/credentials (not found), and for the lab file
+  /home/SDSMT.LOCAL/bscott/opt/endor/endor-readonly.credentials (not found)`, or a missing key or bucket.
   A read that fails while you are looking at the image is logged once and tried again a few seconds later.
 - **Channel alignment** (the `.align.json` of opym) is read from local folders only; over S3 the open logs one line saying
   so and shows the channels unshifted.
@@ -327,6 +334,7 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_S3_CONNECTIONS` | S3 connections kept open, default 16 |
 | `CHIMERAX_NGFF_S3_TIMEOUT` | S3 socket timeout in seconds, default 20 |
 | `CHIMERAX_NGFF_S3_CA_BUNDLE` | CA file used to verify the S3 server's certificate |
+| `CHIMERAX_NGFF_S3_SHARED_CREDENTIALS` | lab-wide read-only credentials file, used when there are no other credentials (empty: off) |
 | `NGFF_CACHE_DIR` | the shared scratch cache of S3 stores; default `/mmfs1/scratch/jacks.local/microscopy/ngff-cache`; another folder (dedicated: empty or already a cache) is made if missing; empty: no cache |
 | `NGFF_CACHE_FILL_CONNECTIONS` | connections the background fill may use, shared between its processes, default 32 |
 | `NGFF_CACHE_FILL_PROCS` | child processes the fill (and the listing) runs in, default 2; `0` runs it inside ChimeraX. The fill reaches about 480-500 MB/s, bounded by the scratch's per-file write cost |
