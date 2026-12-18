@@ -8,7 +8,8 @@ that measures the GPU):
   [NGFF_PLAYBACK_FRAMES=20] [NGFF_PLAYBACK_FPS=5] [NGFF_PLAYBACK_PASSES=2] \\
   [NGFF_PLAYBACK_OUT=<file.json>] [NGFF_PLAYBACK_WAIT=0] [NGFF_PLAYBACK_SWITCH=1] \\
   [NGFF_PLAYBACK_EVICT=1] [NGFF_PLAYBACK_PLAYER=player|slider] [NGFF_PLAYBACK_JUMP=1] \\
-  [NGFF_PLAYBACK_PROFILE=1] tests/chimerax/run_gui.sh --exit --script tests/chimerax/playback.py
+  [NGFF_PLAYBACK_CHANNEL_STEPS=1,2] [NGFF_PLAYBACK_PROFILE=1] \\
+  tests/chimerax/run_gui.sh --exit --script tests/chimerax/playback.py
 Environment:
   NGFF_PLAYBACK_STORE   a store folder (or s3:// URL); opened with `open "<store>" format ngff`, as
   the
@@ -16,6 +17,12 @@ Environment:
   NGFF_PLAYBACK_STEP    display step (1 = full resolution, 2 = level 1, ...); unset = what the
   bundle
                         shows when the store opens
+  NGFF_PLAYBACK_CHANNEL_STEPS  a step per channel, e.g. 1,2 (channel 0 full resolution, channel 1
+                        level 1): set after the open (and after NGFF_PLAYBACK_STEP), one
+                        `volume #<shown> step N` per channel, to play channels whose blocks
+                        differ in size (with CHIMERAX_NGFF_DISPLAY_BITS=16 that is what used to
+                        hold the player for the gate's 5 s: `gate_timed_out` must stay 0); an
+                        empty entry (1,,2) leaves that channel as it is
   NGFF_PLAYBACK_START   first time point played (default 0)
   NGFF_PLAYBACK_FRAMES  time points per pass, start .. start+frames-1 (default 20)
   NGFF_PLAYBACK_FPS     target frames per second, the player's maxFrameRate (default 5)
@@ -147,6 +154,9 @@ from chimerax.map_series.play import Play_Series
 HERE = os.path.dirname(os.path.abspath(__file__))
 store = os.environ["NGFF_PLAYBACK_STORE"]
 step_env = os.environ.get("NGFF_PLAYBACK_STEP", "").strip()
+channel_steps = [x.strip() for x in os.environ.get("NGFF_PLAYBACK_CHANNEL_STEPS", "").split(",")]
+if not any(channel_steps):
+    channel_steps = []
 start = int(os.environ.get("NGFF_PLAYBACK_START", "0"))
 nframes = int(os.environ.get("NGFF_PLAYBACK_FRAMES", "20"))
 fps = float(os.environ.get("NGFF_PLAYBACK_FPS", "5"))
@@ -510,6 +520,16 @@ def apply_step(n):
     """`volume <shown frames> step n` and read them, as timing.py does (not the hidden frames)."""
     shown = " ".join("#" + shown_volume(c).id_string for c in range(len(series)))
     run(session, f"volume {shown} step {n}")  # noqa: F821
+    for c in range(len(series)):
+        shown_volume(c).matrix()
+
+
+def apply_channel_steps(steps):
+    """`volume <shown frame of channel c> step N` for each channel with a step in `steps`, and read
+    the frames."""
+    for c, n in enumerate(steps[: len(series)]):
+        if n:
+            run(session, f"volume #{shown_volume(c).id_string} step {n}")  # noqa: F821
     for c in range(len(series)):
         shown_volume(c).matrix()
 
@@ -915,6 +935,7 @@ def report_profile(t_play, t_end):
 summary = {
     "store": store,
     "step": step_env or "default",
+    "channel_steps": channel_steps,
     "start": start,
     "frames": nframes,
     "fps": fps,
@@ -992,6 +1013,14 @@ def main():
         apply_step(step_env)
         calibrate()
         pump(lambda: len(draws) > n0 and draws[-1]["ok"], "draw at the set step")
+    if channel_steps:
+        phase[0] = "step"
+        n0 = len(draws)
+        apply_channel_steps(channel_steps)
+        calibrate()
+        pump(lambda: len(draws) > n0 and draws[-1]["ok"], "draw at the channel steps")
+        line("channel_steps", ",".join(channel_steps))
+        line("channel_levels", ",".join(str(requested_level[c]) for c in sorted(requested_level)))
     line("play_level", requested_level[0])
     summary["play_level"] = requested_level[0]
     if do_evict:

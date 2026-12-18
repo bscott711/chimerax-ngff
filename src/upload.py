@@ -5,7 +5,9 @@ of a full-resolution 8-bit time point, 90 to 150 ms for a frame of two channels,
 freezes for that long at every step. Here a channel's block goes through a pixel-unpack buffer
 (PBO) in stages, each of them a few milliseconds at most on the main thread:
 
-  a. main thread: texture storage allocated, PBOs from a small reused pool mapped;
+  a. main thread: texture storage allocated (immutable, glTexStorage3D, where the context has it:
+     the first glTexSubImage3D into a glTexImage3D texture cost 45 to 55 ms in the driver, twice
+     per time point), PBOs from a small reused pool mapped;
   b. worker threads: the block copied into the mapped memory (memcpy, no GIL, no GL);
   c. a later tick, main thread: buffer unmapped, glTexSubImage3D from it (the call returns at
      once, the DMA runs in the GPU), a fence inserted;
@@ -41,7 +43,14 @@ MAX_POOL_COUNT = 8  # ...and this many blocks
 MAX_PART_BYTES = 96 * 2**20  # a pixel-unpack buffer is at most this big (a block goes in several)
 COLD_MAP_MIN_BYTES = 16 * 2**20  # a buffer this big that was never mapped is mapped once a tick
 COLD_MAPS_PER_TICK = 1
-SEND_BYTES = 128 * 2**20  # a tick sends about this much to the GPU (one buffer of a big block)
+# A tick sends at most this much to the GPU, and at least one buffer. The GPU copies from the
+# buffers at 42 to 49 GB/s (measured on the RTX PRO 6000) and the main thread only issues the call
+# (0.1 ms per buffer), so the limit is what the GPU may spend between two frames: 10 ms of copying
+# is 450 MB. A whole 8-bit full-resolution channel is 434 MiB, so the limit is a little over it:
+# one channel goes in a tick, not a channel and a bit of the next (a loop of 100 full-resolution
+# time points replayed at 28 frames a second with it, 3.4 with 128 MiB, stalls of the main thread
+# under 35 ms).
+SEND_BYTES = 512 * 2**20
 MAX_STARTS = (
     1  # uploads started (and sent to the GPU) in one tick, at most (per_tick for small blocks)
 )
@@ -127,10 +136,11 @@ def part_count(shape, itemsize):
     return len(split_planes(nz, ny * nx * itemsize))
 
 
-def per_tick(block_bytes):
+def per_tick(block_bytes, channels=1):
     """Uploads of blocks of block_bytes to start, and to finish, in one tick: as many as make about
-    TICK_BYTES, between MAX_STARTS and MAX_PER_TICK."""
-    return max(MAX_STARTS, min(MAX_PER_TICK, TICK_BYTES // max(1, block_bytes)))
+    TICK_BYTES, between MAX_STARTS and MAX_PER_TICK, and at least `channels` (every channel of a
+    time point can start in one tick; what goes to the GPU in it is limited by SEND_BYTES)."""
+    return max(MAX_STARTS, channels, min(MAX_PER_TICK, TICK_BYTES // max(1, block_bytes)))
 
 
 def pool_size(budget, block_bytes, most=None):
@@ -383,13 +393,15 @@ class Uploader:
             if b > a
         ]
 
-    def warm(self, nbytes):
+    def warm(self, nbytes, count=None):
         """Make (or take) one pool buffer of nbytes that was never mapped and map it once, so that
         the first upload does not wait for the driver to pin its memory. At most one per call, and
         not in a tick that mapped a big one already (0.3 ms per MB); free buffers of other sizes
-        (another resolution level was shown before) make room. True if it did one."""
+        (another resolution level was shown before) make room. The pool holds `count` buffers of
+        this size at most (default: all it may hold). True if it did one."""
         if self.disabled or self.pool_limit <= 0 or nbytes <= 0:
             return False
+        count = self.pool_limit if count is None else min(count, self.pool_limit)
         big = nbytes >= COLD_MAP_MIN_BYTES
         if big and self._cold_left <= 0:
             return False  # a buffer was pinned this tick already: the next one waits
@@ -399,7 +411,7 @@ class Uploader:
             right = [b for b in self.pool if b.nbytes == nbytes]
             buf = next((b for b in right if not b.busy and not b.warm), None)
             if buf is None:
-                if len(right) >= self.pool_limit:
+                if len(right) >= count:
                     return False
                 while len(self.pool) >= self.pool_limit:
                     other = next((b for b in self.pool if not b.busy and b.nbytes != nbytes), None)
@@ -422,11 +434,14 @@ class Uploader:
 
     # -- stages c and d ---------------------------------------------------------------------
 
-    def advance(self, starts=MAX_STARTS, ready=MAX_READY):
+    def advance(self, starts=MAX_STARTS, ready=MAX_READY, group=None):
         """Move the uploads in flight on a stage: finished ones (every fence signalled) are returned
-        as (item, block, texture); slabs not mapped yet are mapped; copies that are done are sent to
-        the GPU (those of at most `starts` blocks)."""
+        as (item, block, texture), at most `ready` of them (with `group`, a function of the item,
+        only those of the group of the first one: a time point at a time); slabs not mapped yet are
+        mapped; copies that are done are sent to the GPU (those of at most `starts` blocks, and
+        about SEND_BYTES of buffers)."""
         done = []
+        done_group = None
         self._cold_left = COLD_MAPS_PER_TICK
         if not self.entries:
             return done
@@ -447,6 +462,10 @@ class Uploader:
                         )
             for e in list(self.entries):
                 if len(done) < ready and all(p.state == "done" for p in e.parts):
+                    if group is not None:
+                        if done and group(e.item) != done_group:
+                            continue
+                        done_group = group(e.item)
                     self.entries.remove(e)
                     self.finished += 1
                     done.append((e.item, e.block, e.texture))
@@ -649,6 +668,7 @@ class GLBackend:
 
     def __init__(self, render):
         self.render = render
+        self._storage = None  # glTexStorage3D usable? (looked up at the first allocation)
 
     def make_current(self):
         self.render.make_current()
@@ -688,16 +708,81 @@ class GLBackend:
             raise Unsupported(dtype.name)
         t = Texture(dimension=3, linear_interpolation=linear)
         nz, ny, nx = shape
-        try:
-            t.initialize_texture((nx, ny, nz), GL.GL_RED, iformat, tdtype, 1)
-        except BaseException:
-            if t.id is not None:
-                t.delete_texture()
-            raise
+        made = False
+        if self.has_texture_storage():
+            try:
+                self._initialize_storage(t, (nx, ny, nz), iformat, linear)
+                made = True
+            except Exception:  # the driver refuses it: allocate as ChimeraX does from now on
+                if t.id is not None:
+                    t.delete_texture()
+                self._storage = False
+                self.drain_errors()
+        if not made:
+            try:
+                t.initialize_texture((nx, ny, nz), GL.GL_RED, iformat, tdtype, 1)
+            except BaseException:
+                if t.id is not None:
+                    t.delete_texture()
+                raise
         t._array_shape = tuple(shape)
         t._numpy_dtype = dtype
         t._ngff_uploaded = True  # made by this module (tests and timing look for it)
         return t
+
+    def has_texture_storage(self):
+        """True when the context has immutable texture storage (glTexStorage3D): OpenGL 4.2 or
+        GL_ARB_texture_storage."""
+        if self._storage is None:
+            self._storage = self._probe_texture_storage()
+        return self._storage
+
+    def _probe_texture_storage(self):
+        try:
+            from OpenGL import GL
+
+            if not bool(getattr(GL, "glTexStorage3D", None)):
+                return False
+            version = (
+                int(GL.glGetIntegerv(GL.GL_MAJOR_VERSION)),
+                int(GL.glGetIntegerv(GL.GL_MINOR_VERSION)),
+            )
+            if version >= (4, 2):
+                return True
+            for i in range(int(GL.glGetIntegerv(GL.GL_NUM_EXTENSIONS))):
+                name = GL.glGetStringi(GL.GL_EXTENSIONS, i)
+                if name in (b"GL_ARB_texture_storage", "GL_ARB_texture_storage"):
+                    return True
+        except Exception:
+            self.drain_errors()
+        return False
+
+    def _initialize_storage(self, t, size, iformat, linear):
+        """What Texture.initialize_texture(size, GL_RED, iformat, type, 1) does for a 3-D texture
+        (opengl.py), with glTexStorage3D for glTexImage3D: the storage is immutable and the driver
+        commits it with the allocation, so the first glTexSubImage3D into it costs 0.05 ms, not the
+        45 to 55 ms of the first one into a glTexImage3D texture. Nothing in ChimeraX specifies a
+        texture again: Texture.fill_opengl_texture deletes the texture when the shape or type
+        differs, and initialize_texture then makes a new one (opengl.py `fill_opengl_texture`)."""
+        from OpenGL import GL
+
+        t.id = tid = GL.glGenTextures(1)
+        t.size = size
+        t._check_maximum_texture_size(size)
+        target = t.gl_target
+        GL.glBindTexture(target, tid)
+        try:
+            GL.glTexStorage3D(target, 1, iformat, size[0], size[1], size[2])
+            GL.glTexParameterfv(target, GL.GL_TEXTURE_BORDER_COLOR, (0, 0, 0, 0))
+            for wrap in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T, GL.GL_TEXTURE_WRAP_R):
+                GL.glTexParameteri(target, wrap, GL.GL_CLAMP_TO_BORDER)
+            interpolation = GL.GL_LINEAR if linear else GL.GL_NEAREST
+            GL.glTexParameteri(target, GL.GL_TEXTURE_MIN_FILTER, interpolation)
+            GL.glTexParameteri(target, GL.GL_TEXTURE_MAG_FILTER, interpolation)
+            GL.glTexParameteri(target, GL.GL_TEXTURE_SWIZZLE_G, GL.GL_RED)
+            GL.glTexParameteri(target, GL.GL_TEXTURE_SWIZZLE_B, GL.GL_RED)
+        finally:
+            GL.glBindTexture(target, 0)
 
     def delete_texture(self, texture):
         texture.delete_texture()

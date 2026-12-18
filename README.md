@@ -220,7 +220,9 @@ ChimeraX reads, colours and uploads a time point the first time it is shown. For
   read in full right away and then loops from memory; otherwise about two dozen time points
   are kept ready while you look at one, and once you start stepping or playing the window
   grows to the memory budget. Time points not yet in the store (a live acquisition) are
-  looked for again every few seconds.
+  looked for again every few seconds. The reads start once the first image is on screen (not
+  before: the open and its first draw share the interpreter lock with them), and for the first
+  second small blocks are read four at a time, not up to eight.
 - **Playing waits for the data.** The slider's Play button and `vseries play` move to the next
   time point only when every shown channel's block of it is in memory; until then the current
   frame stays on screen and the player tries again on the next frame, so no read blocks the
@@ -234,7 +236,8 @@ ChimeraX reads, colours and uploads a time point the first time it is shown. For
   held frame would repeat in the movie). A move to a far time point (the player's first step
   after a jump) reads and uploads that time point first. While a series plays the Model Panel is
   not rebuilt at every step (each step adds and closes image models, and the rebuild of 200
-  volumes takes 150 to 300 ms); it refills once, half a second after the player has stopped.
+  volumes takes 150 to 300 ms), from the moment Play is pressed, so a refill still pending from a
+  step change does not land in the first frame; it refills once, half a second after the player has stopped.
   A whole 8-bit full-resolution series (96 GB of memory, 48 GB of video memory per window by
   default, both bounded by what is free) stays resident, and an evicted block's memory is read
   into again instead of being allocated anew.
@@ -252,10 +255,19 @@ ChimeraX reads, colours and uploads a time point the first time it is shown. For
   data. A block bigger than 96 MiB (a full-resolution channel is 432 MiB at 8 bits) goes through
   several buffers, one slab of planes each: the driver pins a buffer's memory when it first maps it
   (0.3 ms per MB, on the main thread), so a buffer is never big enough to take 100 ms, one is
-  pinned per tick, and the pool is pinned while nothing moves. Without room for the buffers
+  pinned per tick, and the pool is pinned while nothing moves. The textures are allocated with
+  immutable storage (`glTexStorage3D`, where the context has it): the first transfer into a texture
+  made the usual way cost the main thread 45 to 55 ms, twice per time point. A tick sends up to
+  512 MiB (a whole 8-bit full-resolution channel) to the GPU, which copies at 42 to 49 GB/s, and
+  starts every channel of a time point; the pool is sized by the biggest block of the shown channels
+  (channels at different steps, or 16 bits, have blocks of different sizes), and a channel whose
+  blocks the pool can never hold is built the stock way and not waited for. Without room for the buffers
   (`CHIMERAX_NGFF_GPU_GB=2`), without OpenGL support, or on a GL error, ChimeraX uploads as before
   (`CHIMERAX_NGFF_UPLOAD=0` does that on purpose).
-- **While a series plays** only the next 8 time points (or those of the loop) get their textures
+- **While a series plays** (from the player's first move: the prefetcher is told at every frame the
+  player runs) the uploads that were started while nothing moved and that the player will not reach
+  are cancelled, at most one time point's textures are installed in a tick, only the next 8 time
+  points (or those of the loop) get their textures
   started, and once those and their data are in memory at most two blocks are read at a time: each
   texture costs the main thread 10 to 20 ms and each read competes with it for the interpreter lock,
   so replaying time points already read runs at the speed of drawing (half resolution: 12 frames

@@ -14,7 +14,9 @@ ChimeraX does.
 
 While an NGFF series plays, the Model Panel is not refilled (its refill rebuilds the whole
 tree, 150 to 300 ms with the 200 volumes of a series, at every step that adds or closes an
-image model); it refills once, as soon as the player has stopped (PANEL_QUIET_S).
+image model); it refills once, as soon as the player has stopped (PANEL_QUIET_S). The hold starts
+when the player is started, not at its first step: a refill left pending by the command that set
+the display step would otherwise run in the frame before that step.
 
 The decision logic (Gate, prefetchers_for, series_playing) does not use chimerax and is tested on
 its own.
@@ -87,8 +89,9 @@ def slider_loop(slider):
 
 def note_step(player, now=None, loop=None):
     """Note that `player` took a step, if it plays an NGFF series (one with a live prefetcher), and
-    tell the prefetchers which time points it goes round (`loop`, (first, last) or None); never
-    raises."""
+    tell the prefetchers which time points it goes round (`loop`, (first, last) or None) and that a
+    player is running (from its first move: the prefetchers go to their play mode at once, not
+    after a few moves); never raises."""
     global _stepped
     try:
         found = prefetchers_for(getattr(player.session, "ngff_prefetchers", ()), player.series)
@@ -98,6 +101,23 @@ def note_step(player, now=None, loop=None):
             set_loop = getattr(p, "set_loop", None)
             if set_loop is not None:
                 set_loop(loop)
+            stepped = getattr(p, "player_stepped", None)
+            if stepped is not None:
+                stepped()
+    except Exception:
+        pass
+
+
+def note_play(player, now=None):
+    """Note that `player` was started (Play_Series.play, the slider's Play button), if it plays an
+    NGFF series, so the Model Panel is held from this frame on. The panel's refill that a step
+    change left pending is a 'new frame' handler registered before the player's, so it can run in
+    the very frame before the player's first move, ahead of note_step (a 130-200 ms stall at the
+    start of play); never raises."""
+    global _stepped
+    try:
+        if prefetchers_for(getattr(player.session, "ngff_prefetchers", ()), player.series):
+            _stepped = time.monotonic() if now is None else now
     except Exception:
         pass
 
@@ -164,8 +184,15 @@ def install():
                 self._ngff_held = False
                 self.step, self.last_rendering_walltime, self._pause_count = saved
 
+    stock_play = Play_Series.play
+
+    def play(self, *args, **kw):
+        note_play(self)
+        return stock_play(self, *args, **kw)
+
     _install_slider()
     _install_panel()
+    Play_Series.play = play
     Play_Series.change_time = change_time
     Play_Series.next_time_cb = next_time_cb
     _installed = True
@@ -201,6 +228,13 @@ def _install_slider():
     except Exception:  # no Qt (nogui): there is no slider
         return
     stock = MapSeriesSlider.next_value_cb
+    stock_play = MapSeriesSlider.play
+
+    def play(self, *args, **kw):
+        player = getattr(self, "_player", None)
+        if player is not None:
+            note_play(player)
+        return stock_play(self, *args, **kw)
 
     def next_value_cb(self, *args):
         player = getattr(self, "_player", None)
@@ -225,4 +259,5 @@ def _install_slider():
                     finally:
                         self._block_update = False
 
+    MapSeriesSlider.play = play
     MapSeriesSlider.next_value_cb = next_value_cb

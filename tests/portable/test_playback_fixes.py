@@ -418,6 +418,69 @@ def test_a_direct_call_while_playing_leaves_a_handler_to_refill_later(panel):
     assert name == "new frame" and pn._frame_drawn_handler is func
 
 
+def test_the_panel_is_held_from_the_moment_the_player_starts(panel):
+    """The refill a step change left pending can run in the frame before the player's first move."""
+    pn, calls, clock = panel
+    p, _ = make_player([object()], answer=True)
+    player.note_play(p)  # play() was called; next_time_cb has not run yet
+    assert pn._fill_tree(always_rebuild=True) is None and calls == []
+    clock.now += player.PANEL_QUIET_S + 0.01  # a player that never steps does not hold it for good
+    assert pn._fill_tree(always_rebuild=True) == "stock"
+
+
+def test_starting_a_series_that_is_not_ngff_does_not_hold_the_panel(panel):
+    pn, calls, _ = panel
+    p = types.SimpleNamespace(session=types.SimpleNamespace(ngff_prefetchers=[]), series=[object()])
+    player.note_play(p)
+    assert pn._fill_tree() == "stock"
+
+
+def test_note_play_never_raises(panel):
+    player.note_play(object())  # no session at all
+
+
+def test_both_play_buttons_note_the_start(monkeypatch):
+    """install() wraps Play_Series.play and the slider's play: each notes the start, then plays."""
+    log = []
+
+    class Play_Series:
+        def play(self):
+            log.append("player play")
+
+        def change_time(self, t):
+            pass
+
+        def next_time_cb(self, *a):
+            pass
+
+    class MapSeriesSlider:
+        _player = object()
+
+        def play(self):
+            log.append("slider play")
+
+        def next_value_cb(self, *a):
+            pass
+
+    for name, attr, cls in (
+        ("chimerax.map_series.play", "Play_Series", Play_Series),
+        ("chimerax.map_series.slider", "MapSeriesSlider", MapSeriesSlider),
+    ):
+        mod = types.ModuleType(name)
+        setattr(mod, attr, cls)
+        monkeypatch.setitem(sys.modules, name, mod)
+    for name in ("chimerax", "chimerax.map_series"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "chimerax.model_panel", None)  # no panel: _install_panel skips
+    monkeypatch.setattr(player, "_installed", False)
+    monkeypatch.setattr(player, "note_play", lambda pl, now=None: log.append(("note", pl)))
+    player.install()
+    p, s = Play_Series(), MapSeriesSlider()
+    p.play()
+    s.play()
+    assert log == [("note", p), "player play", ("note", MapSeriesSlider._player), "slider play"]
+
+
 # -- a loop over part of a series is planned as a loop ---------------------------------------------
 
 
@@ -820,3 +883,158 @@ def test_the_pool_is_not_warmed_while_the_series_moves(prefetch):
     assert pf._warm_due(changed=False)  # the control: nothing moves
     make_playing(pf)
     assert not pf._warm_due(changed=False)
+
+
+# -- play mode from the player's first move --------------------------------------------------------
+
+
+class Stepped(Prefetcher):
+    def __init__(self, series, answer=True):
+        super().__init__(series, answer)
+        self.steps = 0
+
+    def player_stepped(self):
+        self.steps += 1
+
+
+def test_the_player_tells_the_prefetcher_at_every_step():
+    s = [object()]
+    p, pf = make_player(s, answer=True)
+    stepped = Stepped(s)
+    p.session.ngff_prefetchers = [stepped]
+    player.note_step(p, loop=(2, 9))
+    player.note_step(p)
+    assert stepped.steps == 2 and stepped.loops == [(2, 9), None]
+    p.session.ngff_prefetchers = [pf]  # a prefetcher with no such method is left alone
+    player.note_step(p)
+
+
+def test_a_series_plays_from_the_players_first_move(prefetch):
+    """Not after PLAYING_STREAK moves: the first three ticks of play ran with every read going."""
+    ahead = range(3, 3 + prefetch.AHEAD_FRAMES + 1)
+    pf = in_memory(prefetch, ahead, cur=2)
+    assert pf.direction.streak == 0
+    assert pf._in_flight_limit() == prefetch.IN_FLIGHT_MAX and not pf._playing_now(time.monotonic())
+    pf.player_stepped()
+    assert pf._playing_now(time.monotonic()) and pf._is_playing(time.monotonic())
+    assert pf._in_flight_limit() == prefetch.IN_FLIGHT_QUIET  # quiet reads, at once
+    assert pf._upload_window(time.monotonic()) == pf._gpu_wanted()[: 1 + prefetch.AHEAD_FRAMES]
+
+
+def test_the_collector_is_frozen_at_the_players_first_move(prefetch, collector):
+    pf = make_prefetcher(prefetch)
+    pf._gc_while_playing(time.monotonic())
+    assert collector == []
+    pf.player_stepped()
+    pf._gc_while_playing(time.monotonic())
+    assert collector == ["freeze"]
+
+
+def test_the_play_mode_ends_when_the_player_stops_running(prefetch, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(prefetch, "time", clock)
+    pf = in_memory(prefetch, range(3, 3 + prefetch.AHEAD_FRAMES + 1), cur=2)
+    pf._idle_since = clock.now - 100
+    pf.player_stepped()
+    clock.now += prefetch.PLAYER_ACTIVE_S / 2
+    pf.player_stepped()  # a player runs at every frame, held or not
+    clock.now += prefetch.PLAYER_ACTIVE_S * 0.9
+    assert pf._playing_now(clock.now)
+    clock.now += prefetch.PLAYER_ACTIVE_S * 0.2
+    assert not pf._playing_now(clock.now)  # nobody has run it since
+    assert pf._in_flight_limit() == prefetch.IN_FLIGHT_MAX
+
+
+def test_the_tick_after_the_first_step_cancels_the_idle_uploads_once(prefetch):
+    pf = reads_pending(prefetch, hint=None)
+    pf._todo = []
+    pf._ahead_ok = True
+    pf._manage_textures = lambda changed: None
+    entered = []
+    pf._enter_play = lambda: entered.append(1)
+    pf.tick()
+    assert entered == []  # nothing is playing
+    pf.player_stepped()
+    pf.player_stepped()
+    pf.tick()
+    pf.tick()
+    assert entered == [1]  # on that move, once
+    pf._player_at = float("-inf")  # the player stopped, and starts again later
+    pf.player_stepped()
+    pf.tick()
+    assert entered == [1, 1]
+
+
+# -- reads wait for the first image ----------------------------------------------------------------
+
+
+def held_at_open(prefetch, textured=False):
+    """A prefetcher just made (reads held until the first image), with reads to start."""
+    pf = reads_pending(prefetch, hint=None)
+    pf._inflight = {}
+    pf._in_flight = prefetch.IN_FLIGHT_MAX
+    pf._reads_held = True
+    pf._born = time.monotonic()
+    pf.session = types.SimpleNamespace(main_view=types.SimpleNamespace(render=object()))
+    pf._todo = [(Grid(t), 0) for t in range(9, 2, -1)]
+    if textured:
+        show_image(pf)
+    return pf
+
+
+def show_image(pf):
+    for c in pf._requests:
+        pf.series[c].maps[pf._cur]._image = types.SimpleNamespace(
+            _planes_3d=types.SimpleNamespace(texture=object())
+        )
+
+
+def test_no_read_starts_before_the_first_image_is_drawn(prefetch):
+    pf = held_at_open(prefetch)
+    pf.tick()
+    pf.tick()
+    assert pf._pool.submitted == [] and len(pf._todo) == 7
+    show_image(pf)  # the first draw built the texture of the time point on screen
+    pf.tick()
+    assert len(pf._pool.submitted) > 0
+
+
+def test_a_prefetcher_that_is_not_held_reads_at_the_first_tick(prefetch):
+    """The control: the hold is the only thing that keeps the reads back."""
+    pf = held_at_open(prefetch)
+    pf._reads_held = False
+    pf.tick()
+    assert len(pf._pool.submitted) > 0
+
+
+def test_the_wait_for_the_first_image_has_an_end(prefetch, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(prefetch, "time", clock)
+    pf = held_at_open(prefetch)
+    pf._born = clock.now
+    clock.now += prefetch.FIRST_IMAGE_WAIT_S - 0.1
+    assert pf._hold_reads()
+    clock.now += 0.2
+    assert not pf._hold_reads() and not pf._reads_held  # an image that is not a texture
+
+
+def test_nothing_is_held_for_a_session_without_graphics_or_a_shown_volume(prefetch):
+    pf = held_at_open(prefetch)
+    pf.session = types.SimpleNamespace(main_view=types.SimpleNamespace(render=None))
+    assert not pf._hold_reads()
+    pf = held_at_open(prefetch)
+    pf._requests = {}
+    assert not pf._hold_reads()
+
+
+def test_small_blocks_get_the_full_in_flight_limit_at_once_after_the_first_image(
+    prefetch, monkeypatch
+):
+    clock = Clock()
+    monkeypatch.setattr(prefetch, "time", clock)
+    pf = held_at_open(prefetch, textured=True)
+    pf._born = clock.now
+    assert not pf._hold_reads()  # the image is there: released now
+    assert pf._in_flight_limit() == prefetch.IN_FLIGHT_MAX  # no ramp: the full limit at once
+    pf._in_flight = prefetch.IN_FLIGHT_BIG  # big blocks are four anyway
+    assert pf._in_flight_limit() == prefetch.IN_FLIGHT_BIG

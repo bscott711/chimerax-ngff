@@ -281,6 +281,7 @@ class Series:
                 _rendering_options=types.SimpleNamespace(colormap_on_gpu=True),
                 _texture_3d_planes=lambda planes=planes: planes,
             )
+            v._update_image = lambda v=v: v._image  # the image is brought to the volume's settings
 
     def copy_display_parameters(self, cur, t):
         self.built.append(t)
