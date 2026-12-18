@@ -4,9 +4,7 @@ import math
 
 import numpy as np
 from chimerax.map_data import GridData
-from opym.display import display_shift, eight_bit_ok, to_8bit_linear
-
-from .store import _BACKGROUND_POOL, _POOL
+from opym.display import display_shift, eight_bit_ok
 
 
 class NGFFGrid(GridData):
@@ -28,22 +26,25 @@ class NGFFGrid(GridData):
                           grid_id=f"{lev.path} t={t} c={c}", default_color=rgba)
 
     def read_matrix(self, ijk_origin, ijk_size, ijk_step, progress):
-        m = self.image.read_block(self.level, self.t, self.c, ijk_origin, ijk_size, ijk_step)
-        return m if self.shift is None else to_8bit_linear(m, self.shift, _POOL)
+        return self.image.read_block(self.level, self.t, self.c, ijk_origin, ijk_size, ijk_step,
+                                     shift=self.shift)
 
-    def read_ahead(self, ijk_origin, ijk_size, ijk_step):
+    def read_ahead(self, ijk_origin, ijk_size, ijk_step, out=None):
         """(matrix, any_data) for the prefetcher, read on its own threads.
 
         any_data is False when none of the chunks the block touches is in the store: the
         time point has not been written yet (a live acquisition), so the block of fill
         values must not be cached. Chunks missing among others are normal (all-zero chunks
         are not written) and give fill values, as they do when ChimeraX reads.
+
+        out, a C-contiguous array of the block's shape and dtype (uint8 when the grid shows
+        16-bit data as 8-bit), is filled and returned instead of a new array, so the
+        memory of a block that is no longer wanted can be reused. When shown as 8-bit the
+        chunks are converted straight into the block: the 16-bit block is never held.
         """
         report = {}
         m = self.image.read_block(self.level, self.t, self.c, ijk_origin, ijk_size, ijk_step,
-                                  background=True, report=report)
-        if self.shift is not None:
-            m = to_8bit_linear(m, self.shift, _BACKGROUND_POOL)
+                                  background=True, report=report, shift=self.shift, out=out)
         return m, report.get("missing", 0) < report.get("chunks", 1)
 
 

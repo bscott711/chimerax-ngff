@@ -21,7 +21,7 @@ import posixpath
 import stat
 
 import numpy as np
-from opym.display import CHANNEL_COLORS, color_rgb, normalize_color
+from opym.display import CHANNEL_COLORS, color_rgb, normalize_color, to_8bit_linear
 from opym.store import LAYOUT_KEY
 
 from . import storage
@@ -193,11 +193,16 @@ class Image:
     # -- reading ------------------------------------------------------------
 
     def read_block(self, k, t, c, ijk_origin, ijk_size, ijk_step, background=False,
-                   report=None):
+                   report=None, shift=None, out=None):
         """Region of level k at time t, channel c, as a (nk, nj, ni) array of value_type.
 
         background=True reads on the prefetch pool without touching the chunk cache. A dict
         passed as `report` is filled in as ZarrArray.read describes.
+        shift (for unsigned 16-bit data) returns the block as uint8 of value >> shift clipped
+        to 255, exactly opym.display.to_8bit_linear(block, shift), but converted chunk by chunk
+        into the result, so the 16-bit block is never held.
+        out, a C-contiguous array of the result's shape and dtype, is filled and returned
+        instead of a new array (the memory of a block that is no longer needed can be reused).
 
         ijk are ChimeraX (x, y, z) indices. Each axis returns 1 + (size - 1) // step values.
         Indices past the end of the array are padded with the fill value: ChimeraX asks
@@ -207,7 +212,19 @@ class Image:
         arr = self.levels[k].array
         dims = self.level_size(k)
         counts = [1 + (int(s) - 1) // int(st) for s, st in zip(ijk_size, ijk_step)]
-        out = np.empty(counts[::-1], self.value_type)
+        if shift is not None and self.value_type != np.dtype(np.uint16):
+            raise ValueError(f"shift needs unsigned 16-bit data, not {self.value_type}")
+        dtype = self.value_type if shift is None else np.dtype(np.uint8)
+        if out is None:
+            out = np.empty(counts[::-1], dtype)
+        elif out.shape != tuple(counts[::-1]) or out.dtype != dtype or not out.flags.c_contiguous:
+            raise ValueError(f"out must be a C-contiguous {dtype} array of shape "
+                             f"{tuple(counts[::-1])}, not {out.dtype} {out.shape}")
+        fill = cast_fill(arr.fill_value, self.value_type)
+        convert = None
+        if shift is not None:
+            fill = to_8bit_linear(np.full(1, fill, self.value_type), shift)[0]
+            convert = _eight_bit_converter(shift)
         valid = []
         for o, st, n, dim in zip(ijk_origin, ijk_step, counts, dims):
             o, st = int(o), int(st)
@@ -215,7 +232,7 @@ class Image:
                 raise ValueError(f"bad region origin {ijk_origin} / step {ijk_step}")
             valid.append(0 if o >= dim else min(n, (dim - 1 - o) // st + 1))
         if valid != counts:
-            out[...] = cast_fill(arr.fill_value, out.dtype)
+            out[...] = fill
         if min(valid) == 0:
             return out
 
@@ -230,7 +247,8 @@ class Image:
                 o, st = int(o), int(st)
                 sel[ai] = (o, o + (nv - 1) * st + 1, st)
         view = out[:valid[2], :valid[1], :valid[0]]
-        arr.read(sel, out=self._array_order_view(view), background=background, report=report)
+        arr.read(sel, out=self._array_order_view(view), background=background, report=report,
+                 convert=convert, fill=fill)
         return out
 
     def _array_order_view(self, view):
@@ -243,6 +261,19 @@ class Image:
         others = [a for a in range(len(self.axes)) if a not in cur]
         view = view[(Ellipsis,) + (np.newaxis,) * len(others)]
         return view.transpose(np.argsort(cur + others))
+
+
+def _eight_bit_converter(shift):
+    """ZarrArray.read `convert` function: src >> shift clipped to 255, into the uint8 dst.
+
+    opym's own to_8bit_linear on each piece, so the result is the one it gives on the whole
+    block (it works value by value).
+    """
+    def convert(src, dst):
+        if src.dtype != np.dtype(np.uint16):  # stored big-endian: byte-swap to native values
+            src = src.astype(np.uint16)
+        dst[...] = to_8bit_linear(np.atleast_1d(src.squeeze()), shift).reshape(src.shape)
+    return convert
 
 
 def chimerax_value_type(dtype):

@@ -52,3 +52,76 @@ def test_can_count_only_small_integers():
     assert not stats.can_count(np.zeros((2, 2, 2), "f4"))
     assert not stats.can_count(np.zeros((2, 2, 2), "u4"))
     assert not stats.can_count(np.zeros((0, 2, 2), "u2"))
+
+
+# -- extent, byte counting and the row sample -------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", ["u1", "i1", "u2", "i2"])
+def test_extent_is_exact_wherever_the_extremes_sit(dtype, monkeypatch):
+    monkeypatch.setattr(stats, "_EXTENT_SLAB", 100)  # many slabs, an odd length
+    info = np.iinfo(dtype)
+    for where in (0, 1, 99, 100, 101, 997, 998):
+        m = RNG.integers(info.min // 2 + 1, info.max // 2, 999).astype(dtype)
+        m[where] = info.max - 1
+        m[(where + 500) % 999] = info.min + 1
+        assert stats.extent(m.reshape(9, 111, 1)) == (info.min + 1, info.max - 1)
+    # the limits themselves, seen early (the scan of that end stops) or last
+    m = RNG.integers(info.min + 1, info.max, 999).astype(dtype)
+    m[3], m[-1] = info.min, info.max
+    assert stats.extent(m) == (info.min, info.max)
+    m[3], m[-1] = info.min, info.min + 5
+    assert stats.extent(m)[0] == info.min and stats.extent(m)[1] == int(m.max())
+
+
+def test_extent_of_a_view_and_a_constant():
+    m = RNG.integers(5, 900, (6, 20, 30)).astype("u2")
+    v = m.transpose(2, 0, 1)  # not C-contiguous
+    assert stats.extent(v) == (int(m.min()), int(m.max()))
+    assert stats.extent(np.full((3, 3, 3), 9, "u1")) == (9, 9)
+
+
+@pytest.mark.parametrize("dtype", ["u1", "i1"])
+@pytest.mark.parametrize("shape", [(5, 7, 9), (1, 1, 1), (3, 5, 11), (7, 31, 17)])
+def test_byte_counts_are_exact_for_odd_sizes_and_slab_edges(dtype, shape, monkeypatch):
+    monkeypatch.setattr(stats, "_SLAB", 50)  # slab edges everywhere, odd sizes included
+    info = np.iinfo(dtype)
+    m = RNG.integers(info.min, info.max + 1, shape).astype(dtype)
+    lo, hi, counts = stats.value_counts(m)
+    rlo, rhi, rcounts = reference(m)
+    assert (lo, hi) == (rlo, rhi)
+    np.testing.assert_array_equal(counts, rcounts)
+
+
+def test_counts_of_a_non_contiguous_block_are_exact():
+    for dtype in ("u1", "u2"):
+        m = RNG.integers(0, 200, (9, 30, 20)).astype(dtype)
+        v = m.transpose(2, 0, 1)
+        lo, hi, counts = stats.value_counts(v)
+        rlo, rhi, rcounts = reference(v)
+        assert (lo, hi) == (rlo, rhi)
+        np.testing.assert_array_equal(counts, rcounts)
+
+
+def test_sample_is_whole_rows_and_as_big_as_the_stride_allows(monkeypatch):
+    monkeypatch.setattr(stats, "SAMPLE_VOXELS", 20000)
+    m = np.zeros((60, 70, 80), "u1")
+    s = stats.sample_stride(m.shape)
+    assert s > 1
+    sample = stats.sample_of(m)
+    assert sample.shape[2] == 80  # whole rows
+    assert sample.shape == (-(-60 // s), -(-70 // (s * s)), 80)
+    assert sample.size <= 1.5 * 20000  # a stride in every axis gives the same count
+    assert stats.sample_of(m[:4, :4, :4]) is not None and stats.sample_stride((4, 4, 4)) == 1
+
+
+@pytest.mark.parametrize("dtype", ["u1", "u2"])
+def test_sampled_counts_keep_exact_extremes_and_total(dtype, monkeypatch):
+    monkeypatch.setattr(stats, "SAMPLE_VOXELS", 20000)
+    m = RNG.gamma(2.0, 20.0, (60, 70, 80)).clip(0, 250).astype(dtype)
+    m[59, 69, 79], m[17, 3, 5] = 250, 1  # extremes away from the sample
+    lo, hi, counts = stats.value_counts(m)
+    rlo, rhi, rcounts = reference(m)
+    assert (lo, hi) == (rlo, rhi) and hi == 250 and lo <= 1
+    assert counts.sum() == pytest.approx(m.size, rel=1e-9)
+    assert np.abs(counts - rcounts).sum() / m.size < 0.1

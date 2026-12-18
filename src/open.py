@@ -57,6 +57,11 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     no_hugepage_stalls()
     from .render import install as install_direct_upload
     install_direct_upload()
+    from .player import install as install_player_gate
+    try:
+        install_player_gate()
+    except Exception as e:  # the player then reads on the main thread, as ChimeraX does
+        session.logger.warning(f"NGFF: the player is not held for reads: {e!r}")
     if bits not in (None, 8, 16):
         raise UserError(f"bits must be 8 or 16, not {bits}")
     remote = storage.is_url(path)
