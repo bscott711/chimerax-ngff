@@ -171,6 +171,71 @@ _BACKGROUND_POOL = ThreadPoolExecutor(_background_threads(),
                                       thread_name_prefix="chimerax-ngff-prefetch")
 
 
+# Scratch space for decoding chunks that are copied out at once (prefetch reads, which keep no
+# chunk): one buffer per thread, reused, instead of a fresh multi-megabyte array per chunk whose
+# page faults cost more than the decoding. Chunks bigger than this are decoded the plain way.
+_SCRATCH_MAX = 64 * 2**20
+_scratch = threading.local()
+
+
+def _scratch_buffer(n):
+    """This thread's reusable n-byte buffer (a uint8 array), grown as needed."""
+    buf = getattr(_scratch, "buf", None)
+    if buf is None or buf.size < n:
+        buf = _scratch.buf = np.empty(n, np.uint8)
+    return buf[:n]
+
+
+_SHIFT_SLAB = 2**23  # elements of the scratch copy held per call: one whole chunk of up to 16 MiB
+# np.clip with Python int limits becomes np.minimum on numpy 2, which is several times slower on
+# uint16 than the clip loop that numpy scalar limits keep.
+_ZERO, _MAX8 = np.uint16(0), np.uint16(255)
+
+
+def _scratch_16(n):
+    """This thread's reusable n-element uint16 array, grown as needed (not zeroed)."""
+    buf = getattr(_scratch, "buf16", None)
+    if buf is None or buf.size < n:
+        buf = _scratch.buf16 = np.empty(n, np.uint16)
+    return buf[:n]
+
+
+def eight_bit_into(src, dst, shift):
+    """dst (uint8) = min(src >> shift, 255) for an unsigned 16-bit src of the same shape.
+
+    The values opym.display.to_8bit_linear(src, shift) gives, with no allocation per call (it
+    allocates an output and temporaries, four passes over the data): when no value reaches
+    256 << shift (the usual case: the shift is chosen so that the brightest values fit) the shift
+    is cast straight into dst, one pass after a read-only maximum; else the shift goes to a
+    per-thread scratch array and a clip casts it into dst. Each numpy call gives up and takes
+    back the GIL, which is costly with many threads converting at once (slabs of 8 planes made
+    them twice as slow), so a chunk takes two or three big calls. dst is often a strided view of
+    a block (a chunk cut off at the edge); casting into it was faster than any extra copy in
+    the real read, though not in a test of the conversion alone.
+    """
+    if src.dtype != np.dtype(np.uint16):  # stored big-endian: byte-swap to native values
+        src = src.astype(np.uint16)
+    if src.size == 0:
+        return
+    if not shift:
+        np.clip(src, _ZERO, _MAX8, out=dst, casting="unsafe")
+    elif int(src.max()) < 256 << shift:
+        np.right_shift(src, shift, out=dst, casting="unsafe")
+    else:
+        if src.ndim == 0:
+            src, dst = src.reshape(1), dst.reshape(1)
+        # split along the first axis longer than 1 (a chunk is (1, 1, z, y, x)) if it is big
+        axis = next((i for i, n in enumerate(src.shape) if n > 1), 0)
+        per_plane = max(1, src.size // src.shape[axis])
+        step = max(1, _SHIFT_SLAB // per_plane)
+        for i in range(0, src.shape[axis], step):
+            sl = (slice(None),) * axis + (slice(i, i + step),)
+            part = src[sl]
+            work = _scratch_16(part.size).reshape(part.shape)
+            np.right_shift(part, shift, out=work)
+            np.clip(work, _ZERO, _MAX8, out=dst[sl], casting="unsafe")
+
+
 def no_hugepage_stalls():
     """Stop numpy asking for transparent huge pages on big arrays.
 
@@ -422,6 +487,9 @@ class ZarrArray:
             ids = ", ".join(str(f.get("id") if isinstance(f, dict) else f) for f in filters)
             raise ZarrError(f"{where}: zarr v2 filters are not supported ({ids})")
         self._decompress = _v2_decompressor(meta.get("compressor"), where)
+        # blosc_decode can write into a buffer we give it (the other codecs are not used so).
+        self._decode_into = (self._decompress is not None
+                             and (meta.get("compressor") or {}).get("id") == "blosc")
         sep = meta.get("dimension_separator") or "."
         if sep not in (".", "/"):
             raise ZarrError(f"{where}: unsupported dimension_separator {sep!r}")
@@ -503,16 +571,27 @@ class ZarrArray:
         """Store key of rel, a key below this array."""
         return self._prefix + "/" + rel if self._prefix else rel
 
-    def _decode_v2(self, data, where):
-        if self._decompress is not None:
-            data = self._decompress(data)
+    def _decode_v2(self, data, where, scratch=False):
         n = math.prod(self.chunks) * self.dtype.itemsize
+        if self._decompress is not None:
+            if scratch and self._decode_into and n <= _SCRATCH_MAX:
+                try:
+                    data = self._decompress(data, out=_scratch_buffer(n))
+                except TypeError:  # an imagecodecs whose blosc_decode has no out=
+                    self._decode_into = False
+                    data = self._decompress(data)
+            else:
+                data = self._decompress(data)
         if len(data) != n:
             raise ZarrError(f"{where}: decoded {len(data)} bytes, expected {n}")
         return np.frombuffer(data, self.dtype).reshape(self.chunks, order=self._order)
 
-    def _read_unit(self, index):
-        """Decoded read unit (chunk or inner chunk) at index, or None when missing."""
+    def _read_unit(self, index, scratch=False):
+        """Decoded read unit (chunk or inner chunk) at index, or None when missing.
+
+        scratch=True may return an array over this thread's reusable buffer: it is valid only
+        until this thread decodes the next chunk with scratch=True.
+        """
         if self._shard is not None:
             return self._read_inner_chunk(index)
         rel = self._key(index)
@@ -521,7 +600,7 @@ class ZarrArray:
             return None
         path = os.path.join(self.path, rel) if self._local else self.path + "/" + rel
         if self.zarr_format == 2:
-            return self._decode_v2(data, path)
+            return self._decode_v2(data, path, scratch)
         return self._pipeline.decode(data, path)
 
     def _shard_index(self, path, rel=None):
@@ -584,16 +663,18 @@ class ZarrArray:
             raise ZarrError(f"{path}: inner chunk {inner} is truncated")
         return self._pipeline.decode(data, f"{path} inner chunk {inner}")
 
-    def read_chunk(self, index, cache=True):
+    def read_chunk(self, index, cache=True, scratch=False):
         """Decoded read unit at index (read-only), or None when missing.
 
         Chunks are kept in the shared cache unless cache is False (used by prefetch, whose
-        blocks are cached whole by ChimeraX).
+        blocks are cached whole by ChimeraX). scratch=True (with cache False) lets the chunk
+        live in a per-thread buffer that the next scratch read on this thread overwrites: use
+        it only to copy the chunk out at once.
         """
         key = (self.path, tuple(index))
         a = CHUNK_CACHE.get(key)
         if a is None:
-            a = self._read_unit(index)
+            a = self._read_unit(index, scratch and not cache)
             if a is None:
                 return None
             a.flags.writeable = False
@@ -627,7 +708,8 @@ class ZarrArray:
             out.append((start, stop, step))
         return out
 
-    def read(self, selection=None, out=None, background=False, report=None):
+    def read(self, selection=None, out=None, background=False, report=None, convert=None,
+             fill=None):
         """Read a strided region into a new array (native byte order) or into out.
 
         selection: per axis a slice, an int (kept as an axis of length 1) or
@@ -637,6 +719,10 @@ class ZarrArray:
         touches) and "missing" (how many of those are not in the store; zarr writers skip
         chunks that are all fill_value, so some missing is normal).
         background=True decodes on the prefetch pool and leaves the chunk cache alone.
+        convert, a function (src, dst), replaces the plain cast of each chunk's part of the
+        region into out: it must write the converted src (a read-only view of a decoded chunk,
+        valid only during the call) into dst (the matching view of out, same shape). fill is then
+        the value of out's dtype for missing chunks (default: fill_value cast to out's dtype).
         """
         sel = self.normalize_selection(selection)
         shape = tuple(len(range(*s)) for s in sel)
@@ -648,18 +734,21 @@ class ZarrArray:
             return out
 
         plans = [_axis_plan(*s, c) for s, c in zip(sel, self.chunks)]
-        fill = cast_fill(self.fill_value, out.dtype)
+        if fill is None:
+            fill = cast_fill(self.fill_value, out.dtype)
 
         def one(task):
             parts = task
             index = tuple(p[0] for p in parts)
             out_sl = tuple(p[2] for p in parts)
-            a = self.read_chunk(index, cache=not background)
+            a = self.read_chunk(index, cache=not background, scratch=background)
             if a is None:
                 out[out_sl] = fill
                 absent.append(index)
-            else:
+            elif convert is None:
                 out[out_sl] = a[tuple(p[1] for p in parts)]
+            else:
+                convert(a[tuple(p[1] for p in parts)], out[out_sl])
 
         tasks = list(itertools.product(*plans))
         absent = []

@@ -11,6 +11,8 @@ All ChimeraX objects (the cache, volumes, the session) are touched on the main t
 workers just read and count, then queue the result for the next 'new frame'.
 """
 
+import gc
+import inspect
 import os
 import queue
 import sys
@@ -18,16 +20,29 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 from chimerax.map_data.datacache import Data_Cache
 
-from . import schedule
+from . import schedule, upload
 
-# Channel-frames being read at once. More reads in flight do not read faster (the decode
-# threads are shared) but their Python code competes with the main thread for the GIL:
-# with 24 in flight, drawing a frame took 0.4 s instead of 0.025 s.
+# Channel-frames being read at once. The decode threads are shared, so more reads in flight do not
+# read bytes faster, but a block is only handed over when all its chunks are in: with few in flight
+# and small blocks the mount is idle between them. So blocks under BIG_BLOCK_BYTES are read as many
+# at a time as keep about IN_FLIGHT_BYTES of decoded data in flight (what four full-resolution
+# blocks are), at least IN_FLIGHT and at most IN_FLIGHT_MAX: their Python code competes with the
+# main thread for the GIL (with 24 in flight, drawing a frame took 0.4 s instead of 0.025 s).
 IN_FLIGHT = 4
+IN_FLIGHT_BYTES = 2 * 2**30
+IN_FLIGHT_MAX = 8
 BIG_BLOCK_BYTES = 256 * 2**20  # blocks this big are mostly I/O and decoding, not Python...
-IN_FLIGHT_BIG = 8  # ...so more of them can be read at once
+# ...so more of them can be read at once. The scratch mount saturates at about 8 file reads
+# (about 2 time points a second of 2 channels at full resolution) and a block's chunks are read by
+# a pool of threads, so a few blocks in flight already fill it; more only make the nearest time
+# point wait for the later ones. Cold, playing 12 time points from the player: 2 in flight read
+# 1.4 time points/s, 4 read 1.96, 8 read 1.87. Four is two time points of two channels at a time.
+# CHIMERAX_NGFF_IN_FLIGHT_BIG overrides it.
+IN_FLIGHT_BIG = 4
+POOL_THREADS = 20  # prefetch worker threads (at least IN_FLIGHT_MAX and IN_FLIGHT_BIG + 4)
 IDLE_FRAMES = 24  # time points kept ready around the shown one until it starts moving
 RESERVE_BYTES = 48 * 2**30  # the cache never takes memory below this much staying available
 GPU_UNKNOWN_BYTES = 8 * 2**30  # texture budget where the free video memory cannot be read
@@ -39,8 +54,50 @@ DEFAULT_FRACTION = 0.75  # of the memory available (plus what the cache holds al
 # acquisition staging and the decon servers share the RAM. On 2026-10-23 one window drew a whole
 # 100-time-point series ahead onto the GPU (50 GB, 98% of it full) and another cached 83 GB.
 # Each window gets a fixed share by default; the env variables below still override.
-DEFAULT_GPU_CAP_BYTES = 8 * 2**30  # video memory for time points drawn ahead
-DEFAULT_CACHE_CAP_BYTES = 16 * 2**30  # memory for time points read ahead
+# The caps are large so that a whole full-resolution series (90 GB at 8 bits, 100 time points of
+# two channels) can stay in memory and loop from there; the bounds below still hold: never more
+# than DEFAULT_FRACTION of the available memory, RESERVE_BYTES left available, GPU_RESERVE_BYTES
+# of video memory left free.
+DEFAULT_GPU_CAP_BYTES = 48 * 2**30  # video memory for time points drawn ahead
+DEFAULT_CACHE_CAP_BYTES = 96 * 2**30  # memory for time points read ahead
+GATE_UPLOAD_S = 1.0  # uploads ahead go on this long after the player's gate last waited for one
+# While a series plays, textures are only started for the next AHEAD_FRAMES time points: each one
+# costs the main thread 10 to 20 ms (the buffer, the fence, the colour table), and a replay of time
+# points that are all textured already would otherwise spend it on the ones past the loop. When
+# nothing has moved for IDLE_S the whole video memory window is drawn ahead again.
+AHEAD_FRAMES = 8
+# The same for reads: while a series plays and the next AHEAD_FRAMES time points are in memory, at
+# most IN_FLIGHT_QUIET blocks are read at once. Reads compete with the main thread for the GIL (at
+# half resolution, replaying time points already read, 8 in flight gave 22 frames/s and 2 gave 44 to
+# 54), and the player does not need them yet; the rest of the series is still read, more slowly.
+IN_FLIGHT_QUIET = 2
+# A series plays from the first move of its player, which tells the prefetcher at every frame it
+# runs (player.note_step): the play window, the quiet reads and the frozen collector apply at once,
+# not after PLAYING_STREAK moves (the first three ticks of play ran with the idle-time uploads and
+# eight reads still going: 100 to 125 ms ticks at the level the series opens at). The player has
+# stopped when it has not run for PLAYER_ACTIVE_S.
+PLAYER_ACTIVE_S = 0.5
+# Reads (and the textures built from them) start once the first image is on screen: the open and its
+# first draw are on the main thread's clock, and 24 time points of reads started in the first tick
+# took 86 to 135 ms of the 0.40 s from the open command to the first image (the reads and the first
+# paint share the interpreter lock). Never longer than FIRST_IMAGE_WAIT_S (an image that is not a
+# 3-D texture is never "built"). After that small blocks are read up to _in_flight at once: capping
+# them for a while (4 in flight against 8) only slowed the first pass after a step change.
+FIRST_IMAGE_WAIT_S = 3.0
+GPU_RECHECK_S = 0.5  # how often the video memory window is re-sized while nothing changes
+STATS_WAIT_S = 0.5  # the main thread waits this long for a histogram being counted
+# A full garbage collection walks every object in the process (hundreds of thousands in ChimeraX)
+# and holds the GIL for 60 to 100 ms, whichever thread's allocation trips it (reader threads
+# allocate the most): a stall of the main thread, at random, a few times in a run of playing. While
+# a series plays the objects there are at that moment are frozen (gc.freeze: later collections
+# skip them), and thawed when nothing has moved for GC_THAW_S, when the next collection frees what
+# died.
+GC_THAW_S = 3.0
+SPARE_MAX = 3  # evicted blocks kept to be read into again
+SPARE_MIN_BYTES = 16 * 2**20  # smaller blocks are not worth keeping
+
+
+_gc_owner = None  # the Prefetcher that froze the collector's objects, while its series plays
 
 
 def available_bytes():
@@ -79,6 +136,36 @@ def default_cache_bytes(avail):
     return min(int(DEFAULT_FRACTION * avail), DEFAULT_CACHE_CAP_BYTES)
 
 
+def in_flight_big():
+    """Big blocks read at once: CHIMERAX_NGFF_IN_FLIGHT_BIG, else IN_FLIGHT_BIG."""
+    value = os.environ.get("CHIMERAX_NGFF_IN_FLIGHT_BIG", "").strip()
+    if value:
+        try:
+            return max(1, int(value))
+        except ValueError:
+            pass
+    return IN_FLIGHT_BIG
+
+
+def in_flight_small(block_bytes):
+    """Blocks under BIG_BLOCK_BYTES read at once: as many as hold IN_FLIGHT_BYTES, between
+    IN_FLIGHT and IN_FLIGHT_MAX; CHIMERAX_NGFF_IN_FLIGHT overrides it."""
+    value = os.environ.get("CHIMERAX_NGFF_IN_FLIGHT", "").strip()
+    if value:
+        try:
+            return max(1, int(value))
+        except ValueError:
+            pass
+    return max(IN_FLIGHT, min(IN_FLIGHT_MAX, IN_FLIGHT_BYTES // max(1, block_bytes)))
+
+
+def upload_enabled():
+    """Textures are uploaded ahead through pixel-unpack buffers (upload.py) unless
+    CHIMERAX_NGFF_UPLOAD is 0/off/no/false (then ChimeraX's own upload builds them)."""
+    value = os.environ.get("CHIMERAX_NGFF_UPLOAD", "").strip().lower()
+    return value not in ("0", "off", "no", "false")
+
+
 def gpu_cap_bytes():
     """Video memory for time points drawn ahead: CHIMERAX_NGFF_GPU_GB (0 turns off drawing ahead
     and bounding), else DEFAULT_GPU_CAP_BYTES."""
@@ -113,30 +200,119 @@ def has_texture(volume):
     return planes is not None and getattr(planes, "texture", None) is not None
 
 
+def texture_for(volume, region):
+    """True when the volume's image holds a texture built for `region` (the region tuple the shown
+    time point has): its step, as the texture holds the whole region at that step. A hidden volume
+    keeps the image it had until ChimeraX updates its settings, so after a change of level it still
+    holds a texture of the old one, which is not the texture of the block the player will show
+    (has_texture is True for it)."""
+    return has_texture(volume) and _texture_fits(volume._image, region)
+
+
+def _texture_fits(image, region):
+    """True when the texture of `image` was built for `region`'s step (the texture holds the whole
+    region at that step on the GPU), or for exactly that region when it is not the whole of it."""
+    got = getattr(image, "_region_unaligned", None)
+    if got is None:
+        return True
+    if tuple(got[2]) != tuple(region[2]):
+        return False
+    options = getattr(image, "_rendering_options", None)
+    return bool(getattr(options, "full_region_on_gpu", False)) or _region_tuple(got) == tuple(
+        region
+    )
+
+
 class FrameCache(Data_Cache):
     """ChimeraX's data cache, evicting the time points furthest from the one shown first.
 
     The stock cache drops the least recently used block, which is the wrong one when a
     series plays: blocks read ahead are the newest but the ones needed last.
+
+    A block evicted while nothing else holds it can be read into again instead of allocating
+    a new 450 MB array (and faulting its pages in): take_buffer hands one out, give_back
+    keeps one on a short free list. The free list counts against the size. on_recycle(array)
+    is called when an array is handed out again, so its statistics can be dropped.
     """
 
-    def __init__(self, size, score):
+    def __init__(self, size, score, on_recycle=None):
         Data_Cache.__init__(self, size)
         self.score = score
+        self.on_recycle = on_recycle
+        self.spare = []  # arrays ready to be read into, oldest first
+        self.spare_bytes = 0
+        self.reused = 0  # arrays handed out again (for tests and timing)
+
+    def _urgency(self, d):
+        try:
+            return self.score(d.key)
+        except Exception:
+            return 0.0
 
     def reduce_use(self):
+        spare = getattr(self, "spare", None)
+        if spare:
+            while spare and self.used + self.spare_bytes > self.size:
+                self.spare_bytes -= spare.pop(0).nbytes
         if self.used <= self.size:
             return
-        def urgency(d):
-            try:
-                return self.score(d.key)
-            except Exception:
-                return 0.0
-        for d in sorted(self.data.values(), key=urgency, reverse=True):
+        for d in sorted(self.data.values(), key=self._urgency, reverse=True):
             if sys.getrefcount(d.value) == 2:  # nothing else holds the array
+                value = d.value
                 self.remove_data(d)
+                self.give_back(value)
+                value = None
                 if self.used <= self.size:
                     break
+
+    def _reusable(self, a):
+        return (isinstance(a, np.ndarray) and a.base is None and a.flags.c_contiguous
+                and a.flags.writeable and a.nbytes >= SPARE_MIN_BYTES)
+
+    def give_back(self, a):
+        """Keep array `a`, which nothing else uses, for take_buffer if it fits in the budget."""
+        if (not self._reusable(a) or len(self.spare) >= SPARE_MAX
+                or self.used + self.spare_bytes + a.nbytes > self.size):
+            return
+        if self.on_recycle is not None:
+            self.on_recycle(a)
+        self.spare.append(a)
+        self.spare_bytes += a.nbytes
+
+    def take_buffer(self, shape, dtype, urgency):
+        """An array of this shape and dtype to read a block into, or None.
+
+        From the free list; else, when the new block would not fit without evicting, the
+        cached block furthest away (and further than `urgency`, the new block's own score)
+        of the same shape, evicted now so its memory is read into instead of freed.
+        """
+        shape, dtype = tuple(shape), np.dtype(dtype)
+        for i, a in enumerate(self.spare):
+            if a.shape == shape and a.dtype == dtype:
+                del self.spare[i]
+                self.spare_bytes -= a.nbytes
+                return self._handed(a)
+        nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+        if nbytes < SPARE_MIN_BYTES or self.used + self.spare_bytes + nbytes <= self.size:
+            return None  # room for a new array
+        best, worst = None, urgency
+        for d in self.data.values():
+            if (d.value.shape == shape and d.value.dtype == dtype
+                    and sys.getrefcount(d.value) == 2 and self._reusable(d.value)):
+                u = self._urgency(d)
+                if u > worst:
+                    best, worst = d, u
+        if best is None:
+            return None
+        a = best.value
+        self.remove_data(best)
+        return self._handed(a)
+
+    def _handed(self, a):
+        self.reused += 1
+        if self.on_recycle is not None:
+            self.on_recycle(a)
+        return a
 
 
 def _region_tuple(region):
@@ -150,13 +326,18 @@ def _root(a):
     return a
 
 
-def make_stats(m, bins=10000):
-    """MatrixValueStatistics of an integer array from stats.value_counts."""
+def make_stats(m, bins=10000, approx=False):
+    """MatrixValueStatistics of an integer array from stats.value_counts; approx: the cheap
+    estimate for the main thread (a small sample, its extremes), see stats.py."""
     from chimerax.map_data import MatrixValueStatistics
 
-    from .stats import value_counts
+    from . import stats
     ms = MatrixValueStatistics.__new__(MatrixValueStatistics)
-    ms.minimum, ms.maximum, ms.counts = value_counts(m, bins)
+    if approx:
+        ms.minimum, ms.maximum, ms.counts = stats.value_counts(
+            m, bins, limit=stats.APPROX_VOXELS, exact_extent=False)
+    else:
+        ms.minimum, ms.maximum, ms.counts = stats.value_counts(m, bins)
     ms.bins = bins
     ms.ccounts = None
     ms.cmass = None
@@ -166,13 +347,37 @@ def make_stats(m, bins=10000):
 class Prefetcher:
     """Keeps the time points around the shown one in ChimeraX's data cache."""
 
+    # defaults for a Prefetcher made without __init__ (tests)
+    _uploader = None  # upload.Uploader, made at the first use of graphics
+    _pool_n = 0  # blocks' worth of pixel-unpack buffers the video memory budget allows (0: stock)
+    _upload_ok = True  # False once the upload ahead is off for good (not available, GL error)
+    _upload_misses = 0  # finished textures in a row that the volume did not take
+    _loop = None  # (first, last) time points of the loop a player goes round, or None
+    _capacity = None  # time points the cache holds at the last replan (None: not planned yet)
+    _in_flight = IN_FLIGHT  # blocks read at once (set again per block size)
+    _geometry = None  # (shape z, y, x, bytes per value) of the biggest shown channel's block
+    _geometries = None  # channel -> the same, of every shown channel
+    _biggest = None  # bytes of the biggest shown channel's block
+    _stock_channels = frozenset()  # channels whose blocks cannot get buffers: stock upload, no wait
+    _player_at = float("-inf")  # when a player of this series last ran (player.note_step)
+    _play_pending = False  # a player has started: the next tick goes to play mode
+    _reads_held = False  # no reads yet: waiting for the first image (set in __init__)
+    _born = 0.0
+    _no_room = False  # the last upload ahead found no video memory for a block
+    _gate_waited = float("-inf")  # when the player's gate last waited for a texture
+    _awaited = None  # the time point it waited for then: its textures are uploaded first
+    _ahead_ok = True
+    _draw_ahead = True
+    _camera = None  # the camera position at the last tick
+    _idle_since = float("-inf")  # when the time point, region or camera last changed
+
     def __init__(self, session, series, budget, on_view=None):
         self.session = session
         self.on_view = on_view  # called (level, t) when the shown level or time point changes
         self.series = list(series)  # one MapSeries per channel
         self.nt = len(self.series[0].maps)
         self.direction = schedule.Direction(self.nt)
-        self.cache = FrameCache(budget, self._urgency)
+        self.cache = FrameCache(budget, self._urgency, self._drop_stats)
         self.cap = budget
         self._explicit_budget = bool(os.environ.get("CHIMERAX_NGFF_PREFETCH_GB", "").strip())
         self._cur = 0
@@ -188,8 +393,19 @@ class Prefetcher:
         self._empty_checked = 0.0
         self._done = queue.SimpleQueue()
         self._stats = {}  # id(block) -> (weakref to block, MatrixValueStatistics)
-        self._pool = ThreadPoolExecutor(IN_FLIGHT_BIG, thread_name_prefix="chimerax-ngff-ahead")
+        self._stats_pending = {}  # id(block) -> (block, Future of its MatrixValueStatistics)
+        self._stats_pool = None  # one thread counting blocks ChimeraX read itself (made on need)
+        self._in_flight_big = in_flight_big()
+        self._pool = ThreadPoolExecutor(max(POOL_THREADS, self._in_flight_big + 4,
+                                            in_flight_small(1)),
+                                        thread_name_prefix="chimerax-ngff-ahead")
         self._in_flight = IN_FLIGHT
+        self._outs = {}  # key -> array being read into (a recycled one), while in flight
+        self._can_out = {}  # grid class -> read_ahead takes out=
+        self.ready_extra = [self._uploaded]  # callables (t) -> bool that are added to ready(t)
+        self._upload_ok = upload_enabled()
+        self._hint = None  # time point the player waits for that the schedule does not want
+        self._gpu_checked = 0.0
         self._failed = False
         # The region the volumes have before they are shown (what ChimeraX reads first).
         self._own_region = {c: _region_tuple(s.maps[-1].region) for c, s in enumerate(self.series)}
@@ -199,6 +415,8 @@ class Prefetcher:
         self._gpu_frames = 1  # time points whose textures may be kept
         self._idle_since = time.monotonic()
         self._camera = None
+        self._born = time.monotonic()
+        self._reads_held = True  # until the first image is drawn (_hold_reads)
         self.built = 0  # textures built ahead (for tests and timing)
         self.closed = False
         self.timings = []  # (time point, read seconds, histogram seconds) per block read
@@ -221,15 +439,21 @@ class Prefetcher:
         """One line for logs and tests: what is cached, in flight and wanted."""
         return (f"t={self._cur} dir={self._dir} wanted={len(self._wanted)} "
                 f"inflight={len(self._inflight)} cached={len(self.cache.data)} blocks "
-                f"({self.cache.used / 2**30:.1f}/{self.cache.size / 2**30:.1f} GB) "
+                f"({self.cache.used / 2**30:.1f}/{self.cache.size / 2**30:.1f} GB, "
+                f"{len(self.cache.spare)} spare, {self.cache.reused} reused) "
                 f"handed over={self.reads} textures built ahead={self.built} gpu window="
                 f"{self._gpu_frames} frame={self._frame_bytes / 2**20:.0f} MB "
-                f"closed={self.closed}")
+                f"closed={self.closed} upload="
+                f"{self._uploader.status() if self._uploader is not None else 'off'}")
 
     def close(self):
         if self.closed:
             return
         self.closed = True
+        global _gc_owner
+        if _gc_owner is self:
+            _gc_owner = None
+            gc.unfreeze()
         triggers = self.session.triggers
         for h in (self._frame_handler, self._close_handler, self._quit_handler):
             if h is None:
@@ -241,10 +465,22 @@ class Prefetcher:
         for fut in self._inflight.values():
             fut.cancel()
         self._pool.shutdown(wait=False)
+        if self._stats_pool is not None:
+            self._stats_pool.shutdown(wait=False)
+        self._stats_pending.clear()
         self.cache.data.clear()
         self.cache.groups.clear()
         self.cache.used = 0
+        self.cache.spare.clear()
+        self.cache.spare_bytes = 0
+        self._outs.clear()
         self._stats.clear()
+        if self._uploader is not None:
+            try:
+                self._uploader.close()
+            except Exception:
+                pass
+            self._uploader = None
 
     def _on_models_closed(self, trigger, models):
         closed = set(models)
@@ -267,18 +503,54 @@ class Prefetcher:
     def tick(self):
         """Take finished blocks, notice a change of frame or region, keep reads going."""
         took = self._take_results()
+        self._collect_stats()
         sig = self._read_signature()
         sig_changed = sig != self._signature
+        self._note_activity(sig_changed)
+        self._gc_while_playing(time.monotonic())
         if sig_changed:
             self._signature = sig
             self._replan(sig)
             self._build_todo()
         elif not self._todo and (took or self._retry_due()):
             self._build_todo()
-        if self._todo and len(self._inflight) < self._in_flight:
+        if self._play_pending:
+            self._play_pending = False
+            if self._ahead_ok:
+                self._guarded(self._enter_play)
+        if self._hold_reads():
+            self._want_stats()
+            return
+        if self._todo and len(self._inflight) < self._in_flight_limit():
             self._submit()
+        elif self._todo and self._hint is not None:
+            self._submit_hint()  # the player waits for it: not behind the reads already running
+        self._want_stats()
         if self._ahead_ok:
             self._manage_textures(sig_changed)
+
+    def _note_activity(self, changed):
+        """Note when something last moved: the shown time point or region, or the camera (reads and
+        drawing ahead wait for IDLE_S of stillness, or go on at once while a series plays)."""
+        try:
+            cam = tuple(self.session.main_view.camera.position.matrix.flat)
+        except Exception:
+            cam = self._camera
+        if changed or cam != self._camera:
+            self._camera = cam
+            self._idle_since = time.monotonic()
+
+    def _gc_while_playing(self, now):
+        """Freeze the garbage collector's objects while a series plays, thaw them when it has
+        stopped for GC_THAW_S (see GC_THAW_S)."""
+        global _gc_owner
+        if self._playing_now(now):
+            if _gc_owner is None:
+                gc.freeze()
+                _gc_owner = self
+        elif _gc_owner is self and now - self._idle_since > GC_THAW_S:
+            _gc_owner = None
+            gc.unfreeze()
 
     def _read_signature(self):
         t = self.series[0].last_shown_time
@@ -294,10 +566,12 @@ class Prefetcher:
 
     def _replan(self, sig):
         t, parts = sig
-        self._dir = self.direction.update(t)
+        self._dir = self.direction.update(t, self._loop)
         self._cur = t
         total = 0
+        before = {c: r[2] for c, r in self._requests.items()}
         self._requests = {}
+        geometries = {}
         for c, shown, region in parts:
             if not shown:
                 continue
@@ -305,29 +579,71 @@ class Prefetcher:
             grid, origin, size, step = block_request(v, region)
             self._requests[c] = (grid.level, step, region)
             total += size[0] * size[1] * size[2] * grid.value_type.itemsize
+            geometries[c] = (
+                tuple(1 + (int(n) - 1) // int(st) for n, st in zip(size, step, strict=False))[::-1],
+                grid.value_type.itemsize,
+            )
+        self._geometries = geometries
+        if before and any(before.get(c) != r[2] for c, r in self._requests.items()):
+            self._drop_stale()  # the level or region changed: nothing built for the old one stays
+        # The pixel-unpack buffers (and their pool limit) are sized by the biggest block of the
+        # shown channels, not the last one's: channels at different steps have blocks of different
+        # sizes.
+        biggest = max(geometries.values(), key=lambda g: int(np.prod(g[0])) * g[1], default=None)
+        if biggest is not None:
+            self._geometry = biggest
+            self._biggest = int(np.prod(biggest[0])) * biggest[1]
         self._frame_bytes = max(total, 1)
         if self.on_view is not None and self._requests:
             try:  # the scratch mirror fetches what is shown next first (cheap, thread-safe)
                 self.on_view(min(r[0] for r in self._requests.values()), t)
             except Exception:
                 self.on_view = None
-        big = self._frame_bytes // max(1, len(self._requests)) >= BIG_BLOCK_BYTES
-        self._in_flight = IN_FLIGHT_BIG if big else IN_FLIGHT
+        block = self._frame_bytes // max(1, len(self._requests))
+        big = block >= BIG_BLOCK_BYTES
+        self._in_flight = self._in_flight_big if big else in_flight_small(block)
         avail = available_bytes()
+        held = self.cache.used + self.cache.spare_bytes
         if avail is not None and not self._explicit_budget:
-            self.cap = default_cache_bytes(avail + self.cache.used)
+            self.cap = default_cache_bytes(avail + held)
         limit = self.cap
         if avail is not None:
-            limit = min(limit, self.cache.used + max(0, avail - RESERVE_BYTES))
+            limit = min(limit, held + max(0, avail - RESERVE_BYTES))
         self.cache.resize(max(limit, self._frame_bytes))
-        capacity = max(1, self.cache.size // self._frame_bytes)
-        if not self.direction.playing and capacity < self.nt:
+        # What a time point takes in the cache: the shown blocks and the blocks of the volumes' own
+        # regions (read before the player copies the shown region onto them). Without the latter a
+        # budget that holds N frames to the byte evicts a wanted one for them, reads it again,
+        # evicts another: 971 reads for 12 time points.
+        per_t = self._frame_bytes + self._own_bytes(t)
+        capacity = max(1, self.cache.size // per_t)
+        if not self._is_playing(time.monotonic()) and capacity < self.nt:
             # Not playing or scrubbing, and the series does not fit: a neighbourhood is
             # enough. The whole budget is for when the time point starts moving, so looking at
             # one frame does not read what cannot all be kept anyway. A series that fits (the
             # whole of a half-resolution one) is read in full, so it loops from memory.
             capacity = min(capacity, IDLE_FRAMES)
-        self._wanted = schedule.wanted(t, self._dir, self.nt, capacity)
+        if self._hint == t:
+            self._hint = None  # the player is there
+        self._capacity = capacity
+        self._wanted = with_hint(schedule.wanted(t, self._dir, self.nt, capacity, self._loop),
+                                 self._hint, capacity)
+
+    def _own_bytes(self, t):
+        """Bytes of the blocks of time point t that are read for the volumes' own regions and
+        are not the shown blocks."""
+        total = 0
+        for c, (_, _, region) in self._requests.items():
+            if self.series[c].maps[t] is None:
+                continue
+            shown = self._key(c, t, region)
+            own = self._key(c, t, self._own_region[c])
+            if own != shown:
+                grid, _, size, step = own
+                n = 1
+                for s, st in zip(size, step, strict=False):
+                    n *= 1 + (int(s) - 1) // int(st)
+                total += n * np.dtype(grid.value_type).itemsize
+        return total
 
     # -- textures ---------------------------------------------------------------
 
@@ -338,20 +654,44 @@ class Prefetcher:
         if view.render is None:  # no graphics (nogui): nothing to keep in video memory
             self._ahead_ok = False
             return
-        cam = tuple(view.camera.position.matrix.flat)
-        if changed or cam != self._camera:
-            self._camera = cam
-            self._idle_since = now
         try:
+            self._ensure_uploader(view.render)
             if changed:
-                self._size_gpu_window()
-                self._trim_images()
-            elif self._draw_ahead and (now - self._idle_since >= IDLE_S
-                                       or self.direction.playing):
-                self._draw_one_ahead()
+                self._resize_gpu(now)
+            elif now - self._gpu_checked >= GPU_RECHECK_S:
+                self._resize_gpu(now)  # other programs may have taken video memory
+            self._guarded(self._advance_uploads)  # uploads in flight move on every tick
+            if self._warm_due(changed):
+                self._guarded(self._warm_pool)
+            if self._drawing_ahead_due(now):
+                if self._upload_active():
+                    self._guarded(self._upload_ahead)
+                elif not changed:
+                    self._draw_one_ahead()
         except Exception as e:
             self._ahead_ok = False
             self.session.logger.warning(f"NGFF drawing ahead stopped: {e!r}")
+
+    def _drawing_ahead_due(self, now):
+        """Draw (upload) time points ahead on this tick: once the camera has been still for IDLE_S,
+        while a series plays, and while the player's gate waits for a texture (whatever the camera
+        does: it is stepping)."""
+        return self._draw_ahead and (now - self._idle_since >= IDLE_S or self._is_playing(now)
+                                     or now - self._gate_waited < GATE_UPLOAD_S)
+
+    def _warm_due(self, changed):
+        """Pin the next of the pool's buffers on this tick: right after opening, while nothing is
+        moving, and only once the frame asked for is on screen (not on the tick of a change of
+        level or time point)."""
+        return (self._draw_ahead and self._upload_active()
+                and not self._playing_now(time.monotonic())
+                and not changed and self._shown_built())
+
+    def _resize_gpu(self, now):
+        """Re-read the free video memory; free the textures outside a smaller window."""
+        self._gpu_checked = now
+        self._size_gpu_window()
+        self._trim_images()
 
     def _size_gpu_window(self):
         """How many time points' textures fit the video memory budget."""
@@ -362,19 +702,58 @@ class Prefetcher:
             budget = self._textured_bytes() + max(0, free - GPU_RESERVE_BYTES)
         if self._gpu_cap is not None:
             budget = min(budget, self._gpu_cap)
-        self._gpu_frames = max(1, int(budget // self._frame_bytes))
+        # The pixel-unpack buffers the upload ahead goes through are counted in the budget (they
+        # are pinned memory, in video memory or host memory depending on the driver; counted in
+        # both when they are in video memory). Where they and one frame ahead do not fit, the
+        # window is what it was without them and the stock upload builds the textures.
+        block = self._biggest_block()
+        pool = upload.pool_size(budget, block) if self._uploader is not None else 0
+        frames = max(1, int((budget - pool * block) // self._frame_bytes))
+        if pool and frames < 2:
+            pool, frames = 0, max(1, int(budget // self._frame_bytes))
+        self._pool_n = pool
+        self._gpu_frames = frames
+        if self._uploader is not None:
+            limit = pool * self._parts_per_block()
+            self._uploader.set_pool_limit(limit)
+            self._update_stock_channels(limit)
+
+    def _biggest_block(self):
+        """Bytes of the biggest block of a shown channel (the pool is sized for it)."""
+        mean = max(1, self._frame_bytes // max(1, len(self._requests)))
+        return max(mean, self._biggest or 0)
+
+    def _update_stock_channels(self, limit):
+        """The channels whose blocks go through more buffers than the pool may hold take the stock
+        upload (and the gate does not wait for their textures); the others are as they were."""
+        geometries = self._geometries or {}
+        stock = {c for c in self._stock_channels if c not in geometries}
+        stock.update(c for c, g in geometries.items() if upload.part_count(*g) > max(0, limit))
+        self._stock_channels = stock
 
     def _textured_bytes(self):
         n = sum(1 for s in self.series for v in s.maps if v is not None and has_texture(v))
-        return n * (self._frame_bytes // max(1, len(self._requests)))
+        pending = self._uploader.pending_bytes() if self._uploader is not None else 0
+        return n * (self._frame_bytes // max(1, len(self._requests))) + pending
 
     def _gpu_wanted(self):
         return self._wanted[:self._gpu_frames]
+
+    def _upload_window(self, now):
+        """Time points whose textures may be started on this tick, most urgent first: the video
+        memory window, but while a series plays (moved less than IDLE_S ago) the shown one and the
+        next AHEAD_FRAMES (inside the loop, when it goes round one)."""
+        order = self._gpu_wanted()
+        if self._playing_now(now):
+            order = order[:self._play_span()]
+        return order
 
     def _trim_images(self):
         """Free the textures of time points outside the video memory window."""
         keep = set(self._gpu_wanted())
         keep.add(self._cur)
+        if self._uploader is not None:
+            self._uploader.cancel(lambda item: item[1] in keep)
         for s in self.series:
             for t, v in enumerate(s.maps):
                 if t in keep or v is None or v.display or v._image is None:
@@ -382,29 +761,393 @@ class Prefetcher:
                 v.close_image()
                 v._style_when_shown = "image"  # so it is rebuilt if it is shown again
 
-    def _draw_one_ahead(self):
-        """Build the texture of the next time point that has its data in memory."""
-        for t in self._gpu_wanted():
-            for c, (_, _, region) in self._requests.items():
-                s = self.series[c]
-                v = s.maps[t]
-                if v is None or v.display or has_texture(v):
+    def _drop_stale(self):
+        """The shown region (its level or step) changed: free the textures of the other time points
+        that were built for the old one, and stop the uploads of blocks of the old one. A texture
+        of the old level must not stay in a volume that will be shown at the new one (it would count
+        as the volume's texture, and the new one never be uploaded ahead)."""
+        if self._uploader is not None:
+            self._uploader.cancel(lambda item: False)  # all of them are for the old blocks
+        for c, request in self._requests.items():
+            for v in self.series[c].maps:
+                if v is None or v.display or v._image is None:
                     continue
-                if self._key(c, t, region) not in self.cache.data:
-                    continue  # still being read
-                self.session.main_view.render.make_current()  # textures belong to this context
-                s.copy_display_parameters(self._cur, t)
-                im = v._image or v._update_image()
-                if not (im._use_3d_texture and im._rendering_options.colormap_on_gpu):
-                    self._draw_ahead = False  # 2-D planes or CPU colours: not built ahead
-                    return
-                pd = im._texture_3d_planes()
-                pd._update_coloring()  # the colour table too: nothing left for the first draw
-                table = getattr(pd, "colormap", None)
-                if table is not None and table.data is not None:
-                    table.fill_opengl_texture()
-                self.built += 1
+                if has_texture(v) and not texture_for(v, request[2]):
+                    v.close_image()
+                    v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+
+    def _draw_one_ahead(self):
+        """Build the texture of the next time point that has its data in memory.
+
+        Time points are taken in the order the player will reach them, and only those the
+        player's gate would let it move to (all shown channels' blocks in memory): never one
+        beyond a time point still being read, so no main-thread time goes to a frame that is
+        not next.
+        """
+        for t in self._upload_window(time.monotonic()):
+            todo = [c for c in self._requests
+                    if (v := self.series[c].maps[t]) is not None and not v.display
+                    and not texture_for(v, self._requests[c][2])]
+            if not todo:
+                continue
+            state = self._state(t)
+            if state == "wait":
                 return
+            if state == "empty":
+                continue
+            c = todo[0]
+            s = self.series[c]
+            v = s.maps[t]
+            render = self.session.main_view.render
+            free = free_video_memory(render)
+            if free is not None and free - self._frame_bytes // len(self._requests) < \
+                    GPU_RESERVE_BYTES:
+                self._resize_gpu(time.monotonic())  # the window shrinks to what is free
+                return
+            render.make_current()  # textures belong to this context
+            s.copy_display_parameters(self._cur, t)
+            im = v._update_image()  # also drops a texture left from another level
+            if not (im._use_3d_texture and im._rendering_options.colormap_on_gpu):
+                self._draw_ahead = False  # 2-D planes or CPU colours: not built ahead
+                return
+            pd = im._texture_3d_planes()
+            pd._update_coloring()  # the colour table too: nothing left for the first draw
+            table = getattr(pd, "colormap", None)
+            if table is not None and table.data is not None:
+                table.fill_opengl_texture()
+            self.built += 1
+            return
+
+    # -- uploading textures ahead (upload.py) -----------------------------------------------
+
+    def _ensure_uploader(self, render):
+        """Make the uploader at the first use of graphics; give the path up where GL lacks what
+        it needs."""
+        if self._uploader is not None or not self._upload_ok:
+            return
+        backend = upload.GLBackend(render)
+        try:
+            backend.make_current()  # the functions are looked up in the current context
+        except Exception as e:
+            self._upload_off(f"no OpenGL context: {e!r}")
+            return
+        why = backend.check()
+        if why:
+            self._upload_off(why)
+            return
+        self._uploader = upload.Uploader(backend, log=self._upload_gave_up)
+
+    def _upload_active(self):
+        """True when textures ahead are uploaded through the pixel-unpack buffers: the path is on
+        and the video memory budget holds the buffers and at least one frame besides the shown
+        one."""
+        return (self._upload_ok and self._uploader is not None and self._pool_n > 0
+                and self._gpu_frames >= 2)
+
+    def _upload_gave_up(self, reason):
+        """The uploader has failed and cleaned up: textures are built the stock way from now on."""
+        self._upload_ok = False
+        self.session.logger.info(
+            f"NGFF: uploading time points ahead through pixel buffers is off ({reason}); "
+            "ChimeraX uploads them itself")
+
+    def _upload_off(self, reason):
+        """Turn the path off for good (clean up what is in flight)."""
+        up, self._uploader = self._uploader, None
+        was_on = self._upload_ok
+        self._upload_ok = False
+        if up is not None:
+            try:
+                up.close()
+            except Exception:
+                pass
+        if was_on:
+            self._upload_gave_up(reason)
+
+    def _guarded(self, step):
+        """Run a step of the upload; any failure turns the path off, never breaks drawing."""
+        try:
+            step()
+        except Exception as e:
+            self._upload_off(f"{e!r}")
+
+    def _advance_uploads(self):
+        """Move the uploads in flight on a stage and install the finished textures."""
+        up = self._uploader
+        if up is None:
+            return
+        n = upload.per_tick(self._frame_bytes // max(1, len(self._requests)), len(self._requests))
+        if self._playing_now(time.monotonic()):
+            # one time point of all its channels at most: each install is 4 to 10 ms of the main
+            # thread, and the frame is drawn in the same tick
+            done = up.advance(
+                starts=n, ready=max(1, len(self._requests)), group=lambda item: item[1]
+            )
+        else:
+            done = up.advance(starts=n, ready=n)
+        i = 0
+        try:
+            while i < len(done):
+                (c, t), block, texture = done[i]
+                i += 1
+                if self._uploader is not up:  # the path was turned off by the one before
+                    up.discard(texture)
+                    continue
+                self._install(c, t, block, texture)
+        except Exception:
+            for _, _, texture in done[i:]:
+                up.discard(texture)
+            raise
+        if self._uploader is up:
+            up.trim_pool()
+
+    def _upload_ahead(self):
+        """Start uploading the next time points' blocks that are in memory, in the order the player
+        reaches them, as many as the buffers and the video memory window allow.
+
+        Only time points the player's gate would let it move to (every shown channel's blocks in
+        memory), never one beyond a time point still being read, as in _draw_one_ahead."""
+        up = self._uploader
+        render = self.session.main_view.render
+        block_bytes = self._frame_bytes // max(1, len(self._requests))
+        started = 0
+        most = upload.per_tick(block_bytes, len(self._requests))  # a whole time point, if need be
+        now = time.monotonic()
+        order = self._upload_window(now)
+        first = self._awaited
+        if first in self._gpu_wanted() and now - self._gate_waited < GATE_UPLOAD_S:
+            # The player's gate waits for it (a jump to a far time point): before the ones the plan
+            # reaches first, not after them.
+            order = [first] + [t for t in order if t != first]
+        else:
+            first = None
+        for t in order:
+            todo = [c for c in self._requests
+                    if c not in self._stock_channels
+                    and (v := self.series[c].maps[t]) is not None and not v.display
+                    and not texture_for(v, self._requests[c][2]) and not up.busy((c, t))]
+            if not todo:
+                continue
+            state = self._state(t)
+            if state == "wait":
+                if t == first:
+                    continue
+                return
+            if state == "empty":
+                continue
+            for c in todo:
+                if started >= most:
+                    return
+                free = free_video_memory(render)
+                if free is not None and free - block_bytes < GPU_RESERVE_BYTES:
+                    self._no_room = True  # the gate does not wait for a texture that cannot come
+                    self._resize_gpu(time.monotonic())  # the window shrinks to what is free
+                    return
+                entry = self.cache.data.get(self._key(c, t, self._requests[c][2]))
+                if entry is None:
+                    continue
+                v = self.series[c].maps[t]
+                linear = bool(getattr(v.rendering_options, "linear_interpolation", True))
+                result = up.begin((c, t), entry.value, linear)
+                if result == "started":
+                    self._no_room = False
+                    started += 1
+                elif result == "full":
+                    if upload.part_count(entry.value.shape, entry.value.dtype.itemsize) \
+                            > max(0, up.pool_limit):
+                        # the pool can never hold this block: the stock upload builds its texture
+                        # and the gate does not wait for it
+                        self._stock_channels = self._stock_channels | {c}
+                        continue
+                    return  # every buffer is in use: at a later tick
+                else:  # unsupported block type, or the uploader gave up
+                    self._upload_off("blocks of this type are not uploaded through buffers"
+                                     if result == "unsupported" else result)
+                    return
+
+    def _parts_per_block(self):
+        """Pixel-unpack buffers the biggest block of a shown channel goes through (upload.py cuts
+        big blocks into slabs)."""
+        geometries = list(self._geometries.values()) if self._geometries else []
+        if self._geometry is not None:
+            geometries.append(self._geometry)
+        return max((upload.part_count(*g) for g in geometries), default=1)
+
+    def _part_bytes(self):
+        """Bytes of one of those buffers."""
+        if self._geometry is None:
+            return min(self._frame_bytes // max(1, len(self._requests)), upload.MAX_PART_BYTES)
+        return upload.part_bytes(*self._geometry)
+
+    def _warm_targets(self):
+        """(bytes, count) of the buffers to have mapped once: for every buffer size the shown
+        channels' blocks go through, the buffers of pool_n blocks of it, the biggest first, as many
+        as the pool's limit leaves (channels at different steps need different sizes)."""
+        up = self._uploader
+        wants = {}
+        for g in (list(self._geometries.values()) if self._geometries else []):
+            size = upload.part_bytes(*g)
+            wants[size] = max(wants.get(size, 0), upload.part_count(*g) * max(1, self._pool_n))
+        if not wants:
+            return [(self._part_bytes(), up.pool_limit)]
+        left, targets = up.pool_limit, []
+        for size in sorted(wants, reverse=True):
+            count = min(wants[size], left)
+            left -= count
+            if count > 0:
+                targets.append((size, count))
+        return targets
+
+    def _warm_pool(self):
+        """While nothing moves, map the pool's buffers once (one per tick): the driver pins the
+        memory of a buffer at its first mapping, 0.3 ms per MB on the main thread, so that is spent
+        here, not at a step of a player. Buffers are at most upload.MAX_PART_BYTES (30 ms). The
+        sizes are those of the buffers the shown blocks take, so a tick does not make buffers the
+        uploads then replace."""
+        for nbytes, count in self._warm_targets():
+            if self._uploader.warm(nbytes, count):
+                return
+
+    def _shown_built(self):
+        """True when every shown channel's volume of the time point on screen has its texture."""
+        for c, request in self._requests.items():
+            v = self.series[c].maps[self._cur]
+            if v is not None and not texture_for(v, request[2]):
+                return False
+        return True
+
+    def _install(self, c, t, block, texture):
+        """Put a finished texture into volume c of time point t: build its Texture3dPlanes with the
+        texture on offer (render.py's wrapper of _fill_textures keeps it instead of uploading),
+        then the colour table, so the first draw has nothing to do. Deletes the texture when
+        the volume cannot take it (it moved on, or has a texture for this region already)."""
+        up = self._uploader
+        s = self.series[c]
+        v = s.maps[t]
+        request = self._requests.get(c)
+        entry = None if request is None or v is None else \
+            self.cache.data.get(self._key(c, t, request[2]))
+        if (entry is None or entry.value is not block or v.display
+                or texture_for(v, request[2])):
+            up.discard(texture)
+            return
+        offer = None
+        try:
+            render = self.session.main_view.render
+            render.make_current()  # textures belong to this context
+            s.copy_display_parameters(self._cur, t)
+            # The image is brought to the volume's region first: one that still holds a texture of
+            # another level drops it (as ChimeraX does at the next draw), so the planes built here
+            # are for this block and take its texture.
+            im = v._update_image()
+            if not (im._use_3d_texture and im._rendering_options.colormap_on_gpu):
+                up.discard(texture)  # 2-D planes or CPU colours: stock path
+                self._upload_off(
+                    "the image is not drawn as a 3-D texture with the colours on the GPU"
+                )
+                return
+            with upload.offering(block, texture) as offer:
+                pd = im._texture_3d_planes()
+            if not offer.taken:
+                up.discard(texture)  # the planes are for another block (region or step changed)
+                self._upload_misses += 1
+                if self._upload_misses >= 3:
+                    self._upload_off("the textures are not the blocks ChimeraX draws")
+                return
+            self._upload_misses = 0
+            pd._update_coloring()  # the colour table too: nothing left for the first draw
+            table = getattr(pd, "colormap", None)
+            if table is not None and table.data is not None:
+                table.fill_opengl_texture()
+            self.built += 1
+        except BaseException:
+            if offer is None or not offer.taken:
+                up.discard(texture)
+            raise
+
+    def _uploaded(self, t):
+        """Readiness check for the player's gate: the textures of time point t are uploaded. True
+        where this path does not apply or cannot deliver (drawing ahead off or failed, the upload
+        path off, no room in video memory for a frame ahead or for another block, t not one of the
+        time points kept ready, a channel not in the store): the player then shows it as before.
+        A False asks the uploads to go on (even with the camera moving, before play is noticed)."""
+        if (not self._ahead_ok or not self._draw_ahead or not self._upload_active()
+                or self._no_room or t not in self._gpu_wanted() or self._state(t) != "ready"):
+            return True
+        for c, request in self._requests.items():
+            if c in self._stock_channels:
+                continue  # its blocks cannot get buffers: the stock upload builds them, no waiting
+            v = self.series[c].maps[t]
+            if v is not None and not v.display and not texture_for(v, request[2]):
+                self._gate_waited = time.monotonic()
+                self._awaited = t
+                return False
+        return True
+
+    # -- readiness (the player's gate) ----------------------------------------------
+
+    def _state(self, t):
+        """"ready" when every shown channel's block of time point t is in memory, "empty"
+        when one is known to have no data in the store (it will not come), else "wait"."""
+        empty = False
+        for c, (_, _, region) in self._requests.items():
+            if self.series[c].maps[t] is None:
+                continue
+            for key in dict.fromkeys((self._key(c, t, region),
+                                      self._key(c, t, self._own_region[c]))):
+                if key in self.cache.data:
+                    continue
+                if key in self._empty:
+                    empty = True
+                else:
+                    return "wait"
+        return "empty" if empty else "ready"
+
+    def ready(self, t):
+        """True when the player can move to time point t without waiting for anything on the
+        main thread: its blocks are in memory (or cannot come: not in the store) and every
+        check in ready_extra (later stages, e.g. texture uploaded) agrees. Also tells the
+        read-ahead to head for t when it is not among the time points wanted."""
+        if self.closed or not self._requests or t == self._cur:
+            return True
+        if self._state(t) == "wait":
+            if not self._can_place(t):
+                return True  # the cache cannot hold it beside the shown one: read as before
+            self._head_for(t)
+            return False
+        if self._hint == t:
+            self._hint = None
+        return all(check(t) for check in self.ready_extra)
+
+    def set_loop(self, loop):
+        """The player goes round time points loop = (first, last) (None: the whole series, or not
+        looping): plan for that loop, so its time points are kept ready, not the ones past its
+        end."""
+        if loop is not None:
+            first, last = loop
+            if not (0 <= first < last < self.nt - 1 or 0 < first < last < self.nt):
+                loop = None  # the whole series, or no loop
+        loop = None if loop is None else (int(loop[0]), int(loop[1]))
+        if loop != self._loop:
+            self._loop = loop
+            self._signature = None  # replan at the next tick
+
+    def _can_place(self, t):
+        """True when the read-ahead can bring time point t in: it is wanted, or the cache holds
+        two or more time points, so a hint puts it next after the shown one."""
+        return t in self._wanted or self._capacity is None or self._capacity >= 2
+
+    def _head_for(self, t):
+        """The player is waiting for t: read it next, ahead of the time points the schedule puts
+        before it (a jump to a far time point, a loop over part of a series that wraps to a time
+        point the direction of travel puts behind)."""
+        if self._hint == t:
+            return
+        if t in self._wanted:
+            if self._wanted.index(t) < self._in_flight:
+                return  # among the first to be read, or running: nothing to change
+        self._hint = t
+        self._signature = None  # replan at the next tick
 
     def _key(self, c, t, region):
         """Data cache key for time t of channel c shown with `region` (shape computed once)."""
@@ -419,7 +1162,9 @@ class Prefetcher:
         grid = key[0]
         cur = self._requests.get(grid.c)
         stale = 0.0 if cur is None or cur[0] == grid.level else 1e6
-        return stale + schedule.score(grid.t, self._cur, self._dir, self.nt)
+        if grid.t == self._hint:
+            return stale + 0.5  # the player is waiting for it: next after the shown one
+        return stale + schedule.score(grid.t, self._cur, self._dir, self.nt, self._loop)
 
     def _retry_due(self):
         return bool(self._empty) and time.monotonic() - self._empty_checked > EMPTY_RETRY_S
@@ -430,10 +1175,14 @@ class Prefetcher:
         for key, fut in list(self._inflight.items()):
             if key[0].t not in wanted and fut.cancel():
                 del self._inflight[key]
+                self.cache.give_back(self._outs.pop(key, None))
         now = time.monotonic()
         self._empty_checked = now
         self._todo = []
-        for t in self._wanted:
+        order = self._wanted
+        if self._hint in order:  # the player waits for it: before the rest, wherever it is planned
+            order = [self._hint] + [t for t in order if t != self._hint]
+        for t in order:
             for c, (_, _, region) in self._requests.items():
                 v = self.series[c].maps[t]
                 if v is None:
@@ -450,18 +1199,122 @@ class Prefetcher:
         self._todo.reverse()  # pop() takes the most urgent
 
     def _submit(self):
-        """Start reads, most urgent first, until IN_FLIGHT are running."""
-        while self._todo and len(self._inflight) < self._in_flight:
-            key = self._todo.pop()
-            if key in self.cache.data or key in self._inflight:
-                continue
-            self._inflight[key] = self._pool.submit(self._read, key)
+        """Start reads, most urgent first, until the limit on blocks in flight."""
+        limit = self._in_flight_limit()
+        while self._todo and len(self._inflight) < limit:
+            self._start(self._todo.pop())
 
-    def _read(self, key):
+    def _play_span(self):
+        """Time points of the plan the player reaches next: the shown one and AHEAD_FRAMES more (at
+        most those of the loop it goes round)."""
+        n = 1 + AHEAD_FRAMES
+        if schedule.in_loop(self._cur, self._loop):
+            n = min(n, self._loop[1] - self._loop[0] + 1)
+        return n
+
+    def player_stepped(self):
+        """A player of this series ran on this frame (player.note_step calls it at every frame the
+        player runs, held or not): the series plays, from its first move."""
+        now = time.monotonic()
+        if not self._player_active(now):
+            self._play_pending = True  # a player starts: the next tick goes to play mode
+        self._player_at = now
+
+    def _player_active(self, now):
+        return now - self._player_at < PLAYER_ACTIVE_S
+
+    def _is_playing(self, now):
+        """True for a series that plays or is scrubbed: its player is running, or it has moved
+        PLAYING_STREAK times in one direction."""
+        return self.direction.playing or self._player_active(now)
+
+    def _playing_now(self, now):
+        """True while a series plays: its player is running (from its first move), or it has moved
+        less than IDLE_S ago, in one direction several times."""
+        return self._player_active(now) or (
+            self.direction.playing and now - self._idle_since < IDLE_S
+        )
+
+    def _enter_play(self):
+        """A player has started: cancel the uploads started while nothing moved that the player will
+        not reach (the whole video memory window, behind it too), as they would be installed one
+        time point a tick, in the ticks of its first frames."""
+        up = self._uploader
+        if up is None or not self._playing_now(time.monotonic()):
+            return
+        keep = set(self._wanted[:self._play_span()])
+        keep.add(self._cur)
+        up.cancel(lambda item: item[1] in keep)
+
+    def _hold_reads(self):
+        """True until the first image is on screen (the shown time point has its texture): reads and
+        textures ahead wait for it (see FIRST_IMAGE_WAIT_S). Also false for a session with no
+        graphics and when no volume is shown."""
+        if not self._reads_held:
+            return False
+        try:
+            wait = (self._requests and self.session.main_view.render is not None
+                    and not self._shown_built()
+                    and time.monotonic() - self._born < FIRST_IMAGE_WAIT_S)
+        except Exception:
+            wait = False
+        if wait:
+            return True
+        self._reads_held = False
+        return False
+
+    def _in_flight_limit(self):
+        """Blocks to read at once now: _in_flight, but IN_FLIGHT_QUIET while a series plays and the
+        time points it reaches next are all in memory (the player is not waiting for a read)."""
+        now = time.monotonic()
+        if (self._in_flight > IN_FLIGHT_QUIET and self._playing_now(now)
+                and all(self._state(t) != "wait" for t in self._wanted[1:self._play_span()])):
+            return IN_FLIGHT_QUIET
+        return self._in_flight
+
+    def _submit_hint(self):
+        """Start the reads of the time point the player waits for at once, whatever is in flight
+        (they are the first of the todo list: its urgency is next after the shown one)."""
+        while self._todo and self._todo[-1][0].t == self._hint:
+            self._start(self._todo.pop())
+
+    def _start(self, key):
+        if key in self.cache.data or key in self._inflight:
+            return
+        out = self._take_out(key)
+        if out is not None:
+            self._outs[key] = out
+        self._inflight[key] = self._pool.submit(self._read, key, out)
+
+    def _take_out(self, key):
+        """A recycled array for the block of `key`, or None (also when the grid cannot read
+        into one)."""
+        grid, origin, size, step = key
+        try:
+            kind = type(grid)
+            can = self._can_out.get(kind)
+            if can is None:
+                params = inspect.signature(grid.read_ahead).parameters
+                can = self._can_out[kind] = "out" in params
+            if not can:
+                return None
+            shape = [1 + (int(n) - 1) // int(st) for n, st in zip(size, step, strict=False)][::-1]
+            return self.cache.take_buffer(shape, grid.value_type, self._urgency(key))
+        except Exception:
+            return None
+
+    def _drop_stats(self, a):
+        """The array is about to hold other data: its histogram is not valid any more."""
+        self._stats.pop(id(a), None)
+
+    def _read(self, key, out):
         grid, origin, size, step = key
         try:
             t0 = time.perf_counter()
-            m, complete = grid.read_ahead(origin, size, step)
+            if out is None:
+                m, complete = grid.read_ahead(origin, size, step)
+            else:
+                m, complete = grid.read_ahead(origin, size, step, out=out)
             t1 = time.perf_counter()
             stats = None
             if complete:
@@ -469,19 +1322,20 @@ class Prefetcher:
                 if can_count(m):
                     stats = make_stats(m)
             self.timings.append((grid.t, t1 - t0, time.perf_counter() - t1))
-            self._done.put((key, m if complete else None, stats, None))
+            self._done.put((key, m if complete else None, stats, None, out))
         except BaseException as e:  # reported on the main thread
-            self._done.put((key, None, None, e))
+            self._done.put((key, None, None, e, out))
 
     def _take_results(self):
         took = False
         while True:
             try:
-                key, m, stats, error = self._done.get_nowait()
+                key, m, stats, error, out = self._done.get_nowait()
             except queue.Empty:
                 break
             took = True
             self._inflight.pop(key, None)
+            self._outs.pop(key, None)
             if error is not None:
                 if not self._failed:
                     self._failed = True
@@ -489,23 +1343,84 @@ class Prefetcher:
                 # Look again in EMPTY_RETRY_S, not at once: a dead remote store would otherwise be
                 # retried in a tight loop (2000 failed reads a second in a test).
                 self._empty[key] = time.monotonic()
+                self.cache.give_back(out)
                 continue
             grid, origin, size, step = key
             if m is None:
                 self._empty[key] = time.monotonic()  # not written yet: look again later
+                self.cache.give_back(out)
                 continue
             self._empty.pop(key, None)
             if key in self.cache.data or grid.t not in set(self._wanted):
+                self.cache.give_back(m)
                 continue
             grid.cache_data(m, origin, size, step)
             self.reads += 1
             if stats is not None:
-                ident = id(m)
-                self._stats[ident] = (weakref.ref(m, lambda _, i=ident: self._stats.pop(i, None)),
-                                      stats)
+                self._set_stats(m, stats)
         return took
 
+    def _set_stats(self, m, stats):
+        ident = id(m)
+        self._stats[ident] = (weakref.ref(m, lambda _, i=ident: self._stats.pop(i, None)), stats)
+
     # -- histograms -----------------------------------------------------------
+
+    def _want_stats(self):
+        """Count the histogram of the blocks on screen that nobody has counted: ChimeraX read
+        them itself (a time point typed or dragged to, the first one shown), and the Volume Viewer
+        asks for their histogram on the main thread a moment later. One thread does it, off the
+        main thread; a later request finds the result (or waits for what is left of it)."""
+        if self.closed:
+            return
+        from .stats import can_count
+
+        try:
+            for c, (_, _, region) in self._requests.items():
+                entry = self.cache.data.get(self._key(c, self._cur, region))
+                if entry is None:
+                    continue
+                m = entry.value
+                ident = id(m)
+                if ident in self._stats or ident in self._stats_pending or not can_count(m):
+                    continue
+                if self._stats_pool is None:
+                    self._stats_pool = ThreadPoolExecutor(
+                        1, thread_name_prefix="chimerax-ngff-stats")
+                self._stats_pending[ident] = (m, self._stats_pool.submit(make_stats, m))
+        except Exception:
+            pass  # the histogram is counted when it is asked for, as before
+
+    def _collect_stats(self):
+        """Take the histograms the stats thread has finished."""
+        for ident, (m, fut) in list(self._stats_pending.items()):
+            if not fut.done():
+                continue
+            del self._stats_pending[ident]
+            try:
+                self._set_stats(m, fut.result())
+            except Exception:
+                pass  # counted on the main thread when asked for, as before
+
+    def stats_now(self, m):
+        """A histogram of block m to use at once, on the main thread: the prefetched one, else the
+        one being counted (waited for up to STATS_WAIT_S), else a cheap estimate from a small
+        sample (make_stats(approx=True)); never the exact walk of the whole block."""
+        ms = self.stats_for(m)
+        if ms is not None:
+            return ms
+        root = _root(m)
+        item = self._stats_pending.get(id(root))
+        if item is not None and item[0] is root:
+            try:
+                item[1].result(timeout=STATS_WAIT_S)
+            except Exception:
+                pass
+            self._collect_stats()
+            ms = self.stats_for(m)
+            if ms is not None:
+                return ms
+        return make_stats(m, approx=True)
 
     def stats_for(self, m):
         """Prefetched statistics when m is a whole prefetched block, else None."""
@@ -518,6 +1433,14 @@ class Prefetcher:
         return item[1]
 
 
+def with_hint(wanted, hint, capacity):
+    """`wanted` with time point `hint` (the one the player waits for) put next after the shown
+    one, if it is not among them; still at most `capacity` time points."""
+    if hint is None or hint in wanted or capacity < 2:
+        return wanted
+    return wanted[:1] + [hint] + wanted[1:capacity - 1]
+
+
 def block_shape(volume, region):
     """(subsampling, origin, size, step) of the block ChimeraX asks for to show `region`.
 
@@ -528,9 +1451,9 @@ def block_shape(volume, region):
     sub, _ = volume.data.choose_subsampling(step)
     sub = tuple(sub)
     return (sub,
-            tuple(i // s for i, s in zip(origin, sub)),
-            tuple((n + s - 1) // s for n, s in zip(size, sub)),
-            tuple(i // s for i, s in zip(step, sub)))
+            tuple(i // s for i, s in zip(origin, sub, strict=False)),
+            tuple((n + s - 1) // s for n, s in zip(size, sub, strict=False)),
+            tuple(i // s for i, s in zip(step, sub, strict=False)))
 
 
 def block_request(volume, region):
@@ -555,8 +1478,10 @@ def _use_fast_stats(volume, prefetcher):
             matrices = self.displayed_matrices(read_matrix)
             if len(matrices) == 1 and can_count(matrices[0]):
                 m = matrices[0]
-                ms = None if prefetcher.closed else prefetcher.stats_for(m)
-                self.matrix_stats = ms or make_stats(m)
+                if prefetcher.closed:
+                    self.matrix_stats = make_stats(m)
+                else:
+                    self.matrix_stats = prefetcher.stats_now(m)
                 return self.matrix_stats
         return Volume.matrix_value_statistics(self, read_matrix)
 

@@ -341,3 +341,100 @@ def test_not_an_array(tmp_path):
 def test_zarr_version_marker():
     # Records which writer ran this suite (shown with pytest -v).
     assert isinstance(ZARR3, bool)
+
+
+# ---------------------------------------------------------------------------
+# eight_bit_into: the 16-bit to 8-bit conversion of prefetch reads
+
+
+def eight_bit_reference(src, shift):
+    return np.minimum(src.astype(np.uint16) >> shift, 255).astype(np.uint8)
+
+
+def values_up_to_the_limit(shape):
+    """Every kind of value: zeros, small, around each shift's saturation point, 65535."""
+    data = RNG.integers(0, 70000, shape).clip(0, 65535).astype(np.uint16)
+    flat = data.reshape(-1)
+    flat[:6] = [0, 1, 255, 256, 1023, 65535][:flat.size]
+    return data
+
+
+@pytest.mark.parametrize("shift", [0, 1, 2, 5, 7, 8, 9, 15])
+def test_eight_bit_into_is_shift_then_clip(shift):
+    from opym.display import to_8bit_linear
+
+    src = values_up_to_the_limit((1, 1, 9, 17, 13))
+    dst = np.full(src.shape, 77, np.uint8)
+    store.eight_bit_into(src, dst, shift)
+    np.testing.assert_array_equal(dst, eight_bit_reference(src, shift))
+    np.testing.assert_array_equal(dst, to_8bit_linear(src, shift))  # what the 16-bit block gives
+    if shift < 8:
+        assert dst.max() == 255  # the clip did something
+    src_copy = src.copy()
+    store.eight_bit_into(src, dst, shift)
+    np.testing.assert_array_equal(src, src_copy)  # the source is not touched
+
+
+@pytest.mark.parametrize("shift", [1, 2, 7])
+def test_eight_bit_into_at_the_saturation_boundary(shift):
+    """Below 256 << shift the shift alone is exact; at it the value must clip to 255, not wrap
+    to 0."""
+    limit = 256 << shift
+    for top in (limit - 2, limit - 1, limit, limit + 1, 65535):
+        src = np.full((1, 1, 3, 4, 5), 3, np.uint16)
+        src[0, 0, 1, 2, 3] = top  # one value is all that decides the path
+        dst = np.zeros(src.shape, np.uint8)
+        store.eight_bit_into(src, dst, shift)
+        np.testing.assert_array_equal(dst, eight_bit_reference(src, shift))
+        assert dst[0, 0, 1, 2, 3] == min(top >> shift, 255)
+
+
+@pytest.mark.parametrize("top", [1000, 65535])  # nothing saturates at shift 2 / something does
+@pytest.mark.parametrize("shift", [0, 2])
+def test_eight_bit_into_views_byte_order_and_read_only_source(shift, top):
+    base = values_up_to_the_limit((6, 10, 12)).clip(0, top)
+    # a partial chunk's view of a big-endian, read-only array, into a transposed view of a block
+    src = base.astype(">u2")[1:6, ::2, 3:8]
+    src.flags.writeable = False
+    block = np.zeros((8, 5, 5), np.uint8)
+    dst = block.transpose(2, 1, 0)[:, :, :5]  # a (5, 5, 5) view with strides in every order
+    assert dst.shape == (5, 5, 5) and not dst.flags.c_contiguous
+    store.eight_bit_into(src, dst, shift)
+    np.testing.assert_array_equal(dst, eight_bit_reference(src, shift))
+    assert not block[5:].any()  # nothing written outside the view
+
+
+@pytest.mark.parametrize("shift", [0, 3])
+@pytest.mark.parametrize("shape", [(1, 1, 7, 8, 9), (7, 8, 9), (7,), (), (1, 1, 1, 5, 9), (0, 4)])
+def test_eight_bit_into_slabs(shape, shift, monkeypatch):
+    monkeypatch.setattr(store, "_SHIFT_SLAB", 100)  # a few planes (or one) per call
+    src = values_up_to_the_limit(shape) if shape else np.array(40000, np.uint16)
+    dst = np.zeros(shape, np.uint8)
+    store.eight_bit_into(src, dst, shift)
+    np.testing.assert_array_equal(dst, eight_bit_reference(src, shift))
+
+
+def test_eight_bit_into_in_threads_and_through_read(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = values_up_to_the_limit((3, 4, 23, 40, 37))
+    write_v2(tmp_path / "a", data, (1, 1, 8, 16, 16), V2_COMPRESSORS["blosc-lz4"])
+    arr = ZarrArray(tmp_path / "a")
+    for shift in (0, 2):
+        for background in (False, True):
+            out = np.zeros((4, 3, 23, 40, 37)[2:], np.uint8)
+            sel = [(1, 2, 1), (2, 3, 1)] + [(0, n, 1) for n in (23, 40, 37)]
+            arr.read(sel, out=out[None, None], background=background,
+                     convert=lambda s, d, sh=shift: store.eight_bit_into(s, d, sh),
+                     fill=np.uint8(0))
+            np.testing.assert_array_equal(out, eight_bit_reference(data[1, 2], shift))
+
+    def one(i):  # the scratch arrays are per thread: results must not mix
+        src = values_up_to_the_limit((1, 1, 20, 30, 30))
+        dst = np.empty(src.shape, np.uint8)
+        for _ in range(20):
+            store.eight_bit_into(src, dst, 2)
+        return np.array_equal(dst, eight_bit_reference(src, 2))
+
+    with ThreadPoolExecutor(8) as ex:
+        assert all(ex.map(one, range(16)))

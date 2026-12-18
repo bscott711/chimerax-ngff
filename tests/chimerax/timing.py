@@ -66,9 +66,9 @@ reads = []
 _read_block = ngff.Image.read_block
 
 
-def counted(self, *args):
+def counted(self, *args, **kwargs):
     reads.append(args[:3])
-    return _read_block(self, *args)
+    return _read_block(self, *args, **kwargs)
 
 
 ngff.Image.read_block = counted

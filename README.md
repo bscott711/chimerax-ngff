@@ -220,14 +220,61 @@ ChimeraX reads, colours and uploads a time point the first time it is shown. For
   read in full right away and then loops from memory; otherwise about two dozen time points
   are kept ready while you look at one, and once you start stepping or playing the window
   grows to the memory budget. Time points not yet in the store (a live acquisition) are
-  looked for again every few seconds.
+  looked for again every few seconds. The reads start once the first image is on screen (not
+  before: the open and its first draw share the interpreter lock with them), and for the first
+  second small blocks are read four at a time, not up to eight.
+- **Playing waits for the data.** The slider's Play button and `vseries play` move to the next
+  time point only when every shown channel's block of it is in memory; until then the current
+  frame stays on screen and the player tries again on the next frame, so no read blocks the
+  window and the first pass runs as fast as the reads arrive (at full resolution that is the
+  mount's rate, about 2 time points of 2 channels per second), the second from memory. Moving the
+  slider or typing a time still reads at once, as ChimeraX does; a time point not in the store,
+  or not read after 5 s, is shown the way ChimeraX shows it rather than freezing the player.
+  The player never waits for something that cannot come: it moves on at once when the texture
+  path is off or has no video memory left, when the cache cannot hold the time point beside the
+  shown one, and while a movie is being recorded (`movie record`, the slider's Record button: a
+  held frame would repeat in the movie). A move to a far time point (the player's first step
+  after a jump) reads and uploads that time point first. While a series plays the Model Panel is
+  not rebuilt at every step (each step adds and closes image models, and the rebuild of 200
+  volumes takes 150 to 300 ms), from the moment Play is pressed, so a refill still pending from a
+  step change does not land in the first frame; it refills once, half a second after the player has stopped.
+  A whole 8-bit full-resolution series (96 GB of memory, 48 GB of video memory per window by
+  default, both bounded by what is free) stays resident, and an evicted block's memory is read
+  into again instead of being allocated anew.
 - **Draw ahead.** When nothing has changed for 0.3 s, or between the steps of a player, the
   next time points' 3-D textures are built one channel at a time, so stepping onto them only
   swaps a texture. A whole half-resolution series (66 GB of textures) stays resident, so it
-  loops with no loading. Video memory is bounded: never below 24 GB left free for other
-  programs on the GPU.
+  loops with no loading. Textures are built only for time points the player can move to
+  next. Video memory is bounded: never below 24 GB left free for other programs on the GPU.
 - **Direct upload.** The block the prefetcher read goes to OpenGL as it is, instead of
   being copied plane by plane into a staging array first.
+- **Upload off the main thread.** The textures built ahead go to the GPU through a small pool of
+  pixel-unpack buffers (pinned, counted in the video memory budget): worker threads copy the block
+  in and the main thread only starts the transfer and polls a fence, a few milliseconds a frame
+  instead of 45 ms per channel, and the player waits for a time point's textures as well as its
+  data. A block bigger than 96 MiB (a full-resolution channel is 432 MiB at 8 bits) goes through
+  several buffers, one slab of planes each: the driver pins a buffer's memory when it first maps it
+  (0.3 ms per MB, on the main thread), so a buffer is never big enough to take 100 ms, one is
+  pinned per tick, and the pool is pinned while nothing moves. The textures are allocated with
+  immutable storage (`glTexStorage3D`, where the context has it): the first transfer into a texture
+  made the usual way cost the main thread 45 to 55 ms, twice per time point. A tick sends up to
+  512 MiB (a whole 8-bit full-resolution channel) to the GPU, which copies at 42 to 49 GB/s, and
+  starts every channel of a time point; the pool is sized by the biggest block of the shown channels
+  (channels at different steps, or 16 bits, have blocks of different sizes), and a channel whose
+  blocks the pool can never hold is built the stock way and not waited for. Without room for the buffers
+  (`CHIMERAX_NGFF_GPU_GB=2`), without OpenGL support, or on a GL error, ChimeraX uploads as before
+  (`CHIMERAX_NGFF_UPLOAD=0` does that on purpose).
+- **While a series plays** (from the player's first move: the prefetcher is told at every frame the
+  player runs) the uploads that were started while nothing moved and that the player will not reach
+  are cancelled, at most one time point's textures are installed in a tick, only the next 8 time
+  points (or those of the loop) get their textures
+  started, and once those and their data are in memory at most two blocks are read at a time: each
+  texture costs the main thread 10 to 20 ms and each read competes with it for the interpreter lock,
+  so replaying time points already read runs at the speed of drawing (half resolution: 12 frames
+  per second from memory with everything running, 45 to 55 with this). The rest of the series goes
+  on being read and drawn ahead once the player stops, more slowly while it plays. Python's
+  garbage collector is frozen while a series plays (a full collection takes 60 to 100 ms on
+  whichever thread triggers it) and thawed three seconds after it stops.
 - **Histogram.** The Volume Viewer histogram of each time point is counted on the
   prefetch thread (exact minimum and maximum; the 10000-bin counts come from a strided
   sample for blocks over 32 Mvoxels) instead of by ChimeraX's single-threaded walk over
@@ -275,7 +322,7 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_GPU_COLORMAP` | `1` (default) or `0`: colour on the CPU, as ChimeraX does by default |
 | `CHIMERAX_NGFF_DISPLAY_BITS` | `8` (default): unsigned 16-bit data is shown as 8-bit; `16`: values as stored. `open x.zarr bits 16` does it for one open |
 | `CHIMERAX_NGFF_HOME_VIEW` | `1` (default): start at the three-quarter home view; `0`: ChimeraX's own look down z. `open x.zarr homeview false` does it for one open |
-| `CHIMERAX_NGFF_PREFETCH_GB` | memory for time points read ahead; default 75 % of the memory available (re-read as you step, so it follows other programs) but at most 16 GB per window (Argus is shared), never leaving less than 48 GB available; `0` turns prefetch off |
+| `CHIMERAX_NGFF_PREFETCH_GB` | memory for time points read ahead; default 75 % of the memory available (re-read as you step, so it follows other programs) but at most 96 GB per window (Argus is shared; a whole 100-time-point full-resolution series is 90 GB at 8 bits), never leaving less than 48 GB available; `0` turns prefetch off |
 | `CHIMERAX_NGFF_PREFETCH_THREADS` | decode threads for prefetch, default 32 |
 | `CHIMERAX_NGFF_S3_CONNECTIONS` | S3 connections kept open, default 16 |
 | `CHIMERAX_NGFF_S3_TIMEOUT` | S3 socket timeout in seconds, default 20 |
@@ -287,7 +334,10 @@ Settings (environment variables):
 | `NGFF_CACHE_DEFER_MB` | most megabytes of the viewer's own reads that may wait to be checked and written (they are written when the viewer is idle), default 512; a read that would overflow it is not written (the fill copies it later) |
 | `NGFF_CACHE_MAX_GB` | most the whole shared cache may hold, default 2000 |
 | `NGFF_CACHE_MAX_DAYS` | a mirrored store not used for this many days is removed, default 14 |
-| `CHIMERAX_NGFF_GPU_GB` | cap on video memory for textures of time points not shown; default 8 GB per window (one window drew a whole 100-time-point series, 50 GB, onto a GPU that also drives every DCV desktop), and 24 GB always stay free for other programs; `0` turns drawing ahead and the bound off |
+| `CHIMERAX_NGFF_GPU_GB` | cap on video memory for textures of time points not shown; default 48 GB per window (on 2026-10-23 one window drew a whole series, 50 GB, onto a GPU that also drives every DCV desktop, so it stays a cap), and 24 GB always stay free for other programs; the window shrinks as free video memory falls (re-read every half second); `2` still plays, with two time points resident; `0` turns drawing ahead and the bound off |
+| `CHIMERAX_NGFF_UPLOAD` | `0` (or `off`, `no`, `false`) builds the textures of time points ahead with ChimeraX's own upload on the main thread (about 45 ms per full-resolution 8-bit channel) instead of the pixel-unpack buffers; default on |
+| `CHIMERAX_NGFF_IN_FLIGHT_BIG` | full-resolution blocks (a channel of a time point) read at once; default 4 (two time points of two channels): the scratch mount saturates at about 8 file reads, and cold playback read 1.4 time points/s with 2 blocks in flight, 1.96 with 4 and 1.87 with 8, so more only makes the nearest time point wait |
+| `CHIMERAX_NGFF_IN_FLIGHT` | blocks read at once for smaller blocks (half resolution and below: 54 MB at level 1); default sized by bytes, about 2 GiB in flight, 4 to 8 blocks |
 
 ## Supported
 
@@ -339,6 +389,20 @@ private Xvfb with Mesa software GL (`NGFF_GUI_GL=software`, measures everything 
 GPU), on a GPU through VirtualGL (does not work with ChimeraX yet), or on the DCV desktop
 with its NVIDIA GPU (`NGFF_GUI_GL=dcv`, the one to use for timings), always with a private
 HOME so your own ChimeraX settings are untouched. Lint with `ruff check src tests`.
+
+`playback.py` (in `tests/chimerax/`, run like `timing.py` under `run_gui.sh`, needs a display) plays a store with ChimeraX's own
+series player, as `vseries play ... maxFrameRate` runs it (`NGFF_PLAYBACK_FPS`, `_FRAMES`, `_START`, `_PASSES`, `_STEP`;
+`NGFF_PLAYBACK_PLAYER=slider` plays with the slider's Play button instead, which counts frames, not seconds), so what the
+bundle puts into the player (the gate that holds a frame until its data is ready) is what is measured. It only watches, and
+prints `PLAYBACK <key> <value>` lines per pass: achieved frames/s, late and skipped frames, ticks the player was held,
+reads done on the main thread (the same tool runs on a version without the gate: holds read n/a, reads show what the
+gate removes), main-thread stalls (max, p95, over 100 ms, the worst five with their time point), when each time point was
+first drawn with its own data at the requested level, GL errors (any fails the run), free video memory and the prefetcher
+status; also open-to-first-image and, with `NGFF_PLAYBACK_SWITCH=1`, the time to switch an open store to full resolution.
+`NGFF_PLAYBACK_OUT=<file>` keeps the raw per-frame records as JSON; the header of the script documents every variable.
+`evict.py` (plain Python, `python3 -I
+tests/chimerax/evict.py <store> --level 0 --t 40-59`) drops the chunk files of some time points from the page cache so
+they are read cold again; `playback.py` runs it, after the open and at the level it plays, when `NGFF_PLAYBACK_EVICT=1`.
 
 ## License
 
