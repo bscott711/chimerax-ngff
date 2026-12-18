@@ -125,3 +125,30 @@ def test_sampled_counts_keep_exact_extremes_and_total(dtype, monkeypatch):
     assert (lo, hi) == (rlo, rhi) and hi == 250 and lo <= 1
     assert counts.sum() == pytest.approx(m.size, rel=1e-9)
     assert np.abs(counts - rcounts).sum() / m.size < 0.1
+
+
+@pytest.mark.parametrize("dtype", ["u1", "i1"])
+def test_byte_counts_of_skewed_blocks_counted_on_many_threads_at_once(dtype, monkeypatch):
+    """What the prefetcher does: several blocks counted at once. The counts of each stay its own,
+    for the skew of real images (a wall of background, a few bright values), every byte present
+    and absent, and a sample that is a strided view."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(stats, "_SLAB", 4096)
+    info = np.iinfo(dtype)
+    blocks = []
+    for i in range(8):
+        m = np.full((9, 40, 33), info.min + i, dtype)
+        m[::3, 5:20, 4:9] = RNG.integers(info.min, info.max + 1, (3, 15, 5)).astype(dtype)
+        m[0, 0, :2] = [info.min, info.max]  # both ends of the type present
+        blocks.append(m)
+    views = [b[:, ::2] for b in blocks]
+
+    def counts(v):
+        return stats._count_bytes(v)
+
+    with ThreadPoolExecutor(8) as ex:
+        got = list(ex.map(counts, views * 3))
+    for g, v in zip(got, views * 3, strict=True):
+        ref = np.bincount(v.view(np.uint8).reshape(-1), minlength=256)
+        np.testing.assert_array_equal(g, ref)

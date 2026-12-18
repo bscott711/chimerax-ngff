@@ -4,7 +4,17 @@ import math
 
 import numpy as np
 from chimerax.map_data import GridData
-from opym.display import display_shift, eight_bit_ok
+from opym.display import display_shift, eight_bit_ok, to_8bit_linear
+
+from .store import _POOL
+
+# Largest block (voxels) that read_matrix reads as 16-bit and converts whole; see read_matrix.
+_WHOLE_BLOCK_VOXELS = 16 * 2**20
+
+
+def _block_voxels(ijk_size, ijk_step):
+    """Voxels of a block: each axis has 1 + (size - 1) // step values (as ngff.Image.read_block)."""
+    return math.prod(1 + (int(n) - 1) // int(st) for n, st in zip(ijk_size, ijk_step, strict=True))
 
 
 class NGFFGrid(GridData):
@@ -26,6 +36,19 @@ class NGFFGrid(GridData):
                           grid_id=f"{lev.path} t={t} c={c}", default_color=rgba)
 
     def read_matrix(self, ijk_origin, ijk_size, ijk_step, progress):
+        """The block ChimeraX asks for, as stored or (with a shift) as uint8 of value >> shift.
+
+        A small block shown as 8-bit is read as 16-bit and converted once, as one numpy call
+        over the block (opym.display.to_8bit_linear): a block of default-step size is a few
+        planes per chunk, and converting each of those small pieces inside the read workers
+        cost more than one conversion of the block (measured on frame steps of an S3 store).
+        A big block is converted chunk by chunk into the result (read_block shift=), so the
+        16-bit block, nearly a gigabyte at full resolution, is never held. The bytes are the
+        same either way.
+        """
+        if self.shift is not None and _block_voxels(ijk_size, ijk_step) <= _WHOLE_BLOCK_VOXELS:
+            m = self.image.read_block(self.level, self.t, self.c, ijk_origin, ijk_size, ijk_step)
+            return to_8bit_linear(m, self.shift, _POOL)
         return self.image.read_block(self.level, self.t, self.c, ijk_origin, ijk_size, ijk_step,
                                      shift=self.shift)
 
@@ -95,7 +118,10 @@ def image_grids(image, levels="auto", projection="mip", gpu_colormap=True, bits=
     shifts = [None] * image.nc
     if bits == 8 and eight_bit_ok(image.levels[0].array.dtype):
         shifts = [display_shift(th[-1][0]) for th in thresholds]
-        thresholds = [tuple((v / 2**sh, b) for v, b in th) for th, sh in zip(thresholds, shifts)]
+        thresholds = [
+            tuple((v / 2**sh, b) for v, b in th)
+            for th, sh in zip(thresholds, shifts, strict=True)
+        ]
     image.display_shifts = shifts
 
     options = rendering_options(image, projection, gpu_colormap)

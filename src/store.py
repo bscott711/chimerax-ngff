@@ -186,6 +186,56 @@ def _scratch_buffer(n):
     return buf[:n]
 
 
+_SHIFT_SLAB = 2**23  # elements of the scratch copy held per call: one whole chunk of up to 16 MiB
+# np.clip with Python int limits becomes np.minimum on numpy 2, which is several times slower on
+# uint16 than the clip loop that numpy scalar limits keep.
+_ZERO, _MAX8 = np.uint16(0), np.uint16(255)
+
+
+def _scratch_16(n):
+    """This thread's reusable n-element uint16 array, grown as needed (not zeroed)."""
+    buf = getattr(_scratch, "buf16", None)
+    if buf is None or buf.size < n:
+        buf = _scratch.buf16 = np.empty(n, np.uint16)
+    return buf[:n]
+
+
+def eight_bit_into(src, dst, shift):
+    """dst (uint8) = min(src >> shift, 255) for an unsigned 16-bit src of the same shape.
+
+    The values opym.display.to_8bit_linear(src, shift) gives, with no allocation per call (it
+    allocates an output and temporaries, four passes over the data): when no value reaches
+    256 << shift (the usual case: the shift is chosen so that the brightest values fit) the shift
+    is cast straight into dst, one pass after a read-only maximum; else the shift goes to a
+    per-thread scratch array and a clip casts it into dst. Each numpy call gives up and takes
+    back the GIL, which is costly with many threads converting at once (slabs of 8 planes made
+    them twice as slow), so a chunk takes two or three big calls. dst is often a strided view of
+    a block (a chunk cut off at the edge); casting into it was faster than any extra copy in
+    the real read, though not in a test of the conversion alone.
+    """
+    if src.dtype != np.dtype(np.uint16):  # stored big-endian: byte-swap to native values
+        src = src.astype(np.uint16)
+    if src.size == 0:
+        return
+    if not shift:
+        np.clip(src, _ZERO, _MAX8, out=dst, casting="unsafe")
+    elif int(src.max()) < 256 << shift:
+        np.right_shift(src, shift, out=dst, casting="unsafe")
+    else:
+        if src.ndim == 0:
+            src, dst = src.reshape(1), dst.reshape(1)
+        # split along the first axis longer than 1 (a chunk is (1, 1, z, y, x)) if it is big
+        axis = next((i for i, n in enumerate(src.shape) if n > 1), 0)
+        per_plane = max(1, src.size // src.shape[axis])
+        step = max(1, _SHIFT_SLAB // per_plane)
+        for i in range(0, src.shape[axis], step):
+            sl = (slice(None),) * axis + (slice(i, i + step),)
+            part = src[sl]
+            work = _scratch_16(part.size).reshape(part.shape)
+            np.right_shift(part, shift, out=work)
+            np.clip(work, _ZERO, _MAX8, out=dst[sl], casting="unsafe")
+
+
 def no_hugepage_stalls():
     """Stop numpy asking for transparent huge pages on big arrays.
 

@@ -26,7 +26,7 @@ from opym.store import LAYOUT_KEY
 
 from . import storage
 from .storage import StorageError
-from .store import ZarrArray, ZarrError, cast_fill, node_info, read_attributes
+from .store import ZarrArray, ZarrError, cast_fill, eight_bit_into, node_info, read_attributes
 
 
 class NGFFError(ValueError):
@@ -266,13 +266,11 @@ class Image:
 def _eight_bit_converter(shift):
     """ZarrArray.read `convert` function: src >> shift clipped to 255, into the uint8 dst.
 
-    opym's own to_8bit_linear on each piece, so the result is the one it gives on the whole
-    block (it works value by value).
+    store.eight_bit_into: the values opym's to_8bit_linear gives (it works value by value, so
+    the result is the one it gives on the whole block), without its allocations and extra passes.
     """
     def convert(src, dst):
-        if src.dtype != np.dtype(np.uint16):  # stored big-endian: byte-swap to native values
-            src = src.astype(np.uint16)
-        dst[...] = to_8bit_linear(np.atleast_1d(src.squeeze()), shift).reshape(src.shape)
+        eight_bit_into(src, dst, shift)
     return convert
 
 

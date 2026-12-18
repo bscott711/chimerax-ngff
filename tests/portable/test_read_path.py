@@ -141,6 +141,26 @@ def test_big_endian_chunks_convert_to_the_same_values(tmp_path):
             np.testing.assert_array_equal(got, reference(im, 1, origin, size, step, 3))
 
 
+@pytest.mark.parametrize("shift", [0, 3])
+@pytest.mark.parametrize("dtype", ["<u2", ">u2"])
+def test_the_converter_of_a_read_goes_through_eight_bit_into(monkeypatch, dtype, shift):
+    """Whatever ZarrArray.read hands the converter (a read-only chunk view, byte-swapped when the
+    store is big-endian) is converted by store.eight_bit_into, into the block."""
+    from cxngff import ngff
+
+    seen = []
+    real = ngff.eight_bit_into
+    monkeypatch.setattr(
+        ngff, "eight_bit_into", lambda s, d, sh: (seen.append((s.dtype, sh)), real(s, d, sh))
+    )
+    src = make_data()[0, 1, :5, :6, :7].astype(dtype)
+    src.flags.writeable = False
+    dst = np.zeros(src.shape, np.uint8)
+    ngff._eight_bit_converter(shift)(src, dst)
+    assert seen == [(np.dtype(dtype), shift)]
+    np.testing.assert_array_equal(dst, to_8bit_linear(src.astype(np.uint16), shift))
+
+
 @pytest.mark.parametrize("shift", [None, 2])
 def test_out_is_filled_and_returned(tmp_path, shift):
     im = open_image(make_store(tmp_path / "s.zarr", make_data(), "v2-blosc"))
@@ -244,3 +264,94 @@ def test_zarr_array_read_convert_and_fill(tmp_path):
     ref[0:3, 4:8, 5:10] = 12  # the removed chunk (0, 1, 1)
     np.testing.assert_array_equal(out, ref)
     assert len(calls) == 3 * 3 * 3 - 1
+
+
+@pytest.fixture
+def grid_module(monkeypatch):
+    """cxngff.grid with a stand-in for chimerax.map_data.GridData (no ChimeraX here)."""
+    import importlib
+    import sys
+    import types
+
+    class GridData:
+        def __init__(self, *args, **kw):
+            pass
+
+    stub = types.ModuleType("chimerax.map_data")
+    stub.GridData = GridData
+    monkeypatch.setitem(sys.modules, "chimerax", types.ModuleType("chimerax"))
+    monkeypatch.setitem(sys.modules, "chimerax.map_data", stub)
+    monkeypatch.delitem(sys.modules, "cxngff.grid", raising=False)
+    mod = importlib.import_module("cxngff.grid")
+    yield mod
+    sys.modules.pop("cxngff.grid", None)
+
+
+def spy_read_block(monkeypatch, im):
+    """Record the shift= each Image.read_block call is given."""
+    from cxngff import ngff
+
+    shifts = []
+    real = ngff.Image.read_block
+
+    def read_block(self, *args, **kw):
+        shifts.append(kw.get("shift"))
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(ngff.Image, "read_block", read_block)
+    return shifts
+
+
+def voxels(size, step):
+    n = 1
+    for s, st in zip(size, step, strict=True):
+        n *= 1 + (s - 1) // st
+    return n
+
+
+@pytest.mark.parametrize("shift", [0, 2, 5])
+def test_small_blocks_are_read_whole_and_converted_once(tmp_path, monkeypatch, grid_module, shift):
+    im = open_image(make_store(tmp_path / "s.zarr", make_data(), "v2-blosc"))
+    for c in (0, 1):
+        g = grid_module.NGFFGrid(im, 0, 0, c, "n", (1, 1, 1, 1), shift)
+        for origin, size, step in REGIONS:
+            want = reference(im, c, origin, size, step, shift)
+            # the threshold is the block itself: a block of exactly that size is still small
+            monkeypatch.setattr(grid_module, "_WHOLE_BLOCK_VOXELS", voxels(size, step))
+            shifts = spy_read_block(monkeypatch, im)
+            got = g.read_matrix(origin, size, step, None)
+            assert shifts == [None], f"{c} {origin} {size} {step}: read 16-bit, then converted"
+            assert got.dtype == np.uint8
+            np.testing.assert_array_equal(got, want, err_msg=f"{c} {origin} {size} {step}")
+
+
+@pytest.mark.parametrize("shift", [0, 2, 5])
+def test_big_blocks_are_converted_chunk_by_chunk(tmp_path, monkeypatch, grid_module, shift):
+    im = open_image(make_store(tmp_path / "s.zarr", make_data(), "v2-blosc"))
+    for c in (0, 1):
+        g = grid_module.NGFFGrid(im, 0, 0, c, "n", (1, 1, 1, 1), shift)
+        for origin, size, step in REGIONS:
+            want = reference(im, c, origin, size, step, shift)
+            monkeypatch.setattr(grid_module, "_WHOLE_BLOCK_VOXELS", voxels(size, step) - 1)
+            shifts = spy_read_block(monkeypatch, im)
+            got = g.read_matrix(origin, size, step, None)
+            assert shifts == [shift], f"{c} {origin} {size} {step}: converted while reading"
+            assert got.dtype == np.uint8
+            np.testing.assert_array_equal(got, want, err_msg=f"{c} {origin} {size} {step}")
+
+
+def test_blocks_shown_as_stored_are_never_converted(tmp_path, monkeypatch, grid_module):
+    im = open_image(make_store(tmp_path / "s.zarr", make_data(), "v2-blosc"))
+    g = grid_module.NGFFGrid(im, 0, 0, 1, "n", (1, 1, 1, 1), None)
+    origin, size, step = REGIONS[0]
+    for limit in (0, 10**9):
+        monkeypatch.setattr(grid_module, "_WHOLE_BLOCK_VOXELS", limit)
+        shifts = spy_read_block(monkeypatch, im)
+        got = g.read_matrix(origin, size, step, None)
+        assert shifts == [None] and got.dtype == np.uint16
+        np.testing.assert_array_equal(got, im.read_block(0, 0, 1, origin, size, step))
+
+
+def test_the_default_threshold_is_the_chimerax_voxel_limit(grid_module):
+    # blocks at ChimeraX's default step (at most its 16 Mvoxel limit) are the small ones
+    assert grid_module._WHOLE_BLOCK_VOXELS == 16 * 2**20
