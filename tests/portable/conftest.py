@@ -32,6 +32,17 @@ def _no_shared_cache_by_default(monkeypatch, tmp_path):
     monkeypatch.setenv("NGFF_CACHE_DIR", "")
 
 
+@pytest.fixture(autouse=True)
+def _no_lab_credentials_by_default(monkeypatch, tmp_path):
+    """The lab-wide read-only credentials file exists on Argus: a test must never read it. The
+    default path is one that does not exist and its variable is unset. Tests that want the lab
+    file set CHIMERAX_NGFF_S3_SHARED_CREDENTIALS (or patch the default) to a file in tmp_path."""
+    from cxngff import s3
+
+    monkeypatch.setattr(s3, "DEFAULT_SHARED_CREDENTIALS", str(tmp_path / "no-lab-credentials"))
+    monkeypatch.delenv("CHIMERAX_NGFF_S3_SHARED_CREDENTIALS", raising=False)
+
+
 @pytest.fixture
 def isolated(monkeypatch, tmp_path):
     """The AWS environment of the cache tests (fake keys, no config files, no cache variables).

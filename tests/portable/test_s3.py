@@ -467,6 +467,99 @@ def test_no_credentials_says_where_it_looked(tmp_path):
     assert "[default]" in str(err)
 
 
+def _lab_file(tmp_path, mode, name="lab-credentials", text=None):
+    path = tmp_path / name
+    path.write_text(
+        text
+        or f"[default]\naws_access_key_id = labid\n"
+        f"aws_secret_access_key = {SECRET}\naws_session_token = {TOKEN}\n\n"
+        f"[other]\naws_access_key_id = otherlabid\naws_secret_access_key = other%secret\n"
+    )
+    path.chmod(mode)
+    return path
+
+
+def test_lab_file_used_when_nothing_else(tmp_path):
+    lab = _lab_file(tmp_path, 0o640)
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    c = s3.load_credentials(env, home=str(tmp_path))
+    assert (c.access_key, c.secret_key, c.session_token) == ("labid", SECRET, TOKEN)
+
+
+def test_lookup_order_env_then_user_file_then_lab_file(tmp_path):
+    lab = _lab_file(tmp_path, 0o640)
+    user = _credentials_file(tmp_path, 0o600)
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    both = {**env, "AWS_SHARED_CREDENTIALS_FILE": str(user)}
+    keys = {"AWS_ACCESS_KEY_ID": "envid", "AWS_SECRET_ACCESS_KEY": SECRET}
+    assert s3.load_credentials({**both, **keys}, home=str(tmp_path)).access_key == "envid"
+    assert s3.load_credentials(both, home=str(tmp_path)).access_key == "fileid"
+    # a user file without the profile falls through to the lab file
+    other = {**both, "AWS_PROFILE": "missing"}
+    assert s3.load_credentials(other, home=str(tmp_path)).access_key == "labid"
+    assert s3.load_credentials(env, home=str(tmp_path)).access_key == "labid"
+
+
+def test_lab_file_ignores_aws_profile(tmp_path):
+    lab = _lab_file(tmp_path, 0o640)
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab), "AWS_PROFILE": "other"}
+    assert s3.load_credentials(env, home=str(tmp_path)).access_key == "labid"
+
+
+def test_lab_file_default_path_when_env_unset(tmp_path, monkeypatch):
+    lab = _lab_file(tmp_path, 0o640)
+    monkeypatch.setattr(s3, "DEFAULT_SHARED_CREDENTIALS", str(lab))
+    assert s3.load_credentials({}, home=str(tmp_path)).access_key == "labid"
+
+
+def test_lab_file_off_when_env_empty(tmp_path, monkeypatch):
+    lab = _lab_file(tmp_path, 0o640)
+    monkeypatch.setattr(s3, "DEFAULT_SHARED_CREDENTIALS", str(lab))
+    err = fails(s3.load_credentials, {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": ""}, str(tmp_path))
+    assert "no S3 credentials" in str(err) and "lab file" not in str(err)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="file modes")
+@pytest.mark.parametrize("mode", [0o640, 0o600, 0o440, 0o400])
+def test_lab_file_mode_accepted(tmp_path, mode):
+    lab = _lab_file(tmp_path, mode)
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    assert s3.load_credentials(env, home=str(tmp_path)).access_key == "labid"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="file modes")
+@pytest.mark.parametrize("mode", [0o660, 0o644, 0o604, 0o642, 0o666])
+def test_lab_file_mode_refused(tmp_path, mode):
+    lab = _lab_file(tmp_path, mode)
+    assert stat.S_IMODE(lab.stat().st_mode) == mode
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    err = fails(s3.load_credentials, env, str(tmp_path))
+    assert str(lab) in str(err) and f"chmod 640 {lab}" in str(err)
+    assert SECRET not in str(err)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs a user that file modes apply to",
+)
+def test_unreadable_lab_file_is_no_credentials(tmp_path):
+    lab = _lab_file(tmp_path, 0o000)
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    err = fails(s3.load_credentials, env, str(tmp_path))
+    assert "no S3 credentials" in str(err) and "(not readable)" in str(err)
+
+
+def test_no_credentials_names_the_lab_file(tmp_path):
+    lab = tmp_path / "absent"
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    text = str(fails(s3.load_credentials, env, str(tmp_path)))
+    assert text.endswith(f", and for the lab file {lab} (not found)")
+    lab = _lab_file(tmp_path, 0o640, text="[default]\naws_access_key_id = x\n")
+    env = {"CHIMERAX_NGFF_S3_SHARED_CREDENTIALS": str(lab)}
+    text = str(fails(s3.load_credentials, env, str(tmp_path)))
+    assert text.endswith(f", and for the lab file {lab} (no complete [default] profile)")
+
+
 def test_endpoint_precedence(tmp_path):
     config = tmp_path / "config"
     config.write_text(
