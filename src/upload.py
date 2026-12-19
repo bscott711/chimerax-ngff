@@ -239,6 +239,7 @@ class _Entry:
         self.texture = texture
         self.parts = parts
         self.nbytes = block.nbytes
+        self.sync = False  # made by upload_now: its texture is the caller's, not handed on
 
     @property
     def state(self):
@@ -262,10 +263,15 @@ class Uploader:
     textures. All of it on the calling (main) thread; `backend` makes the GL calls.
     """
 
+    tick_max_s = 0.0  # the longest call recorded in `timings` since the start (never reset)
+
     def __init__(self, backend, workers=COPY_THREADS, log=None, pool_limit=MAX_POOL):
         self.backend = backend
         self.log = log  # called once with the reason when the path is given up
         self.pool_limit = pool_limit
+        self.sync_reserve = (
+            0  # warm buffers only upload_now may take (the pool holds this many more)
+        )
         self.disabled = None  # reason, once the path is off (every later begin() says "off")
         self.entries = []  # in flight, oldest first
         self.pool = []
@@ -284,13 +290,21 @@ class Uploader:
 
     def pending_bytes(self):
         """Texture bytes of the uploads in flight (allocated, not yet in a volume)."""
-        return sum(e.nbytes for e in self.entries)
+        return sum(e.nbytes for e in self.entries if not e.sync)
 
     def busy(self, item):
         return any(e.item == item for e in self.entries)
 
     def max_tick_s(self):
         return max((s for _, s in self.timings), default=0.0)
+
+    def _timed(self, what, t0):
+        """Record how long a call took (`timings`) and keep the running maximum `tick_max_s`,
+        which the trace reads (`max_tick_s` scans the whole deque)."""
+        dt = time.perf_counter() - t0
+        self.timings.append((what, dt))
+        if dt > self.tick_max_s:
+            self.tick_max_s = dt
 
     # -- stage a ----------------------------------------------------------------------------
 
@@ -331,7 +345,7 @@ class Uploader:
             return "off"
         self.started += 1
         self._last_active = time.monotonic()
-        self.timings.append(("begin", time.perf_counter() - t0))
+        self._timed("begin", t0)
         return "started"
 
     def _undo(self, entry, bufs, tex):
@@ -357,6 +371,72 @@ class Uploader:
                 self.backend.delete_texture(tex)
         except Exception:
             pass
+
+    def upload_now(self, item, block, linear=True):
+        """Upload `block` now, on the calling (main) thread with the context current, through
+        buffers that are free and were mapped before (so nothing is pinned, nothing allocated but
+        the texture), the copy threads filling them: about 17 ms for a 453 MB channel, where the
+        stock glTexImage3D takes 37 to 52. Returns the texture, which GL orders the next draw
+        after; the entry stays in flight, flagged sync, until the fences signal, when advance()
+        gives its buffers back (the texture is the caller's). None, with nothing changed, when this
+        is not possible (path off, block not supported, not enough warm free buffers, GL error)."""
+        if self.disabled or not supported(block):
+            return None
+        t0 = time.perf_counter()
+        nz, ny, nx = block.shape
+        itemsize = block.dtype.itemsize
+        ranges = split_planes(nz, ny * nx * itemsize)
+        nbytes = part_bytes(block.shape, itemsize)
+        if sum(1 for b in self.pool if not b.busy and b.warm and b.nbytes == nbytes) < len(ranges):
+            return None  # the reserve is warm buffers: not mapped ones would pin memory here
+        tex = None
+        entry = None
+        bufs = []
+        try:
+            self.backend.make_current()
+            bufs = self._acquire_parts(len(ranges), nbytes, sync=True)
+            tex = self.backend.alloc_texture(block.shape, block.dtype, linear)
+            entry = _Entry(
+                item,
+                block,
+                tex,
+                [_Part(b, z0, z1) for b, (z0, z1) in zip(bufs, ranges, strict=True)],
+            )
+            entry.sync = True
+            self.entries.append(entry)
+            self._map_parts(entry)
+            if any(p.state != "copying" for p in entry.parts):
+                raise RuntimeError("a warm buffer was not mapped")
+            for f in entry.futures:
+                f.result()
+            for p in entry.parts:
+                p.futures = []
+                p.dst = None
+                p.fence = self.backend.unmap_upload(
+                    p.buf.pbo, tex, (p.z1 - p.z0, ny, nx), block.dtype, p.z0
+                )
+                p.state = "fenced"
+                p.sent_at = time.monotonic()
+            self.backend.check_error()
+        except Exception:
+            if entry is not None:
+                for p in entry.parts:
+                    if p.state == "fenced" and p.fence is not None:
+                        try:
+                            self.backend.delete_fence(p.fence)
+                        except Exception:
+                            pass
+                        p.fence = None
+                        p.state = "new"
+            self._undo(entry, bufs, tex)
+            try:
+                self.backend.drain_errors()
+            except Exception:
+                pass
+            return None
+        self._last_active = time.monotonic()
+        self._timed("sync", t0)
+        return tex
 
     def _map_parts(self, entry):
         """Map the buffers of the entry's slabs not mapped yet and start copying into them: all
@@ -401,7 +481,8 @@ class Uploader:
         this size at most (default: all it may hold). True if it did one."""
         if self.disabled or self.pool_limit <= 0 or nbytes <= 0:
             return False
-        count = self.pool_limit if count is None else min(count, self.pool_limit)
+        room = self.pool_limit + self.sync_reserve
+        count = room if count is None else min(count, room)
         big = nbytes >= COLD_MAP_MIN_BYTES
         if big and self._cold_left <= 0:
             return False  # a buffer was pinned this tick already: the next one waits
@@ -413,7 +494,7 @@ class Uploader:
             if buf is None:
                 if len(right) >= count:
                     return False
-                while len(self.pool) >= self.pool_limit:
+                while len(self.pool) >= room:
                     other = next((b for b in self.pool if not b.busy and b.nbytes != nbytes), None)
                     if other is None:
                         return False
@@ -429,7 +510,7 @@ class Uploader:
         except Exception as e:
             self._fail(f"warming a buffer failed: {e!r}")
             return False
-        self.timings.append(("warm", time.perf_counter() - t0))
+        self._timed("warm", t0)
         return True
 
     # -- stages c and d ---------------------------------------------------------------------
@@ -461,6 +542,10 @@ class Uploader:
                             f"the GPU did not finish an upload in {FENCE_TIMEOUT_S:g} s"
                         )
             for e in list(self.entries):
+                if e.sync and all(p.state == "done" for p in e.parts):
+                    self.entries.remove(e)  # its buffers are back in the pool; the texture is drawn
+                    self.finished += 1
+                    continue
                 if len(done) < ready and all(p.state == "done" for p in e.parts):
                     if group is not None:
                         if done and group(e.item) != done_group:
@@ -500,7 +585,7 @@ class Uploader:
             self.backend.check_error()
         except Exception as e:
             self._fail(f"upload stage failed: {e!r}")
-        self.timings.append(("advance", time.perf_counter() - t0))
+        self._timed("advance", t0)
         self._last_active = time.monotonic()
         return done
 
@@ -517,7 +602,7 @@ class Uploader:
     def cancel(self, keep):
         """Stop the uploads in flight whose item `keep(item)` does not accept; their textures are
         deleted and their buffers freed."""
-        drop = [e for e in self.entries if not keep(e.item)]
+        drop = [e for e in self.entries if not e.sync and not keep(e.item)]
         if drop:
             self._drop(drop)
 
@@ -547,11 +632,13 @@ class Uploader:
                 p.fence = None
                 if p.state != "done":  # a finished slab gave its buffer back already
                     self._release(p.buf)
+            if e.sync:
+                continue  # its texture is in a volume
             try:
                 self.backend.delete_texture(e.texture)
             except Exception:
                 pass
-        self.timings.append(("cancel", time.perf_counter() - t0))
+        self._timed("cancel", t0)
 
     def _fail(self, reason):
         """Give the path up: clean everything up, say why once."""
@@ -579,9 +666,13 @@ class Uploader:
 
     # -- the pool ---------------------------------------------------------------------------
 
-    def _acquire_parts(self, n, nbytes):
+    def _acquire_parts(self, n, nbytes, sync=False):
         """n free buffers of nbytes (marked busy), or None when the pool cannot give that many
-        (those taken are given back)."""
+        (those taken are given back). Unless `sync` (upload_now), no more than pool_limit buffers
+        are busy at once: the buffers the pool holds above that (sync_reserve, once warmed) stay
+        free for upload_now, and the uploads ahead have what they had without a reserve."""
+        if not sync and sum(1 for b in self.pool if b.busy) + n > max(0, self.pool_limit):
+            return None
         got = []
         try:
             for _ in range(n):
@@ -599,7 +690,9 @@ class Uploader:
         return got
 
     def _acquire(self, nbytes):
-        """A free buffer of this size (made, or a free one of another size replaced), or None."""
+        """A free buffer of this size (made, or a free one of another size replaced), or None. A
+        warm one first. New ones only while the pool holds fewer than pool_limit buffers (the sync
+        reserve is never grown from here)."""
         free = [b for b in self.pool if not b.busy and b.nbytes == nbytes]
         if free:
             return max(free, key=lambda b: b.warm)  # a warm one first
@@ -633,10 +726,12 @@ class Uploader:
             except Exception:
                 pass
 
-    def set_pool_limit(self, n):
-        """Buffers the pool may hold; free ones above it are deleted."""
+    def set_pool_limit(self, n, reserve=0):
+        """Buffers the pool may hold, n for the uploads ahead and `reserve` more that only
+        upload_now may use; free ones above that are deleted."""
         self.pool_limit = n
-        extra = len(self.pool) - max(0, n)
+        self.sync_reserve = max(0, reserve)
+        extra = len(self.pool) - max(0, n) - self.sync_reserve
         for b in [b for b in self.pool if not b.busy][: max(0, extra)]:
             self.pool.remove(b)
             try:

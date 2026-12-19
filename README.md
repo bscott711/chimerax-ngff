@@ -5,8 +5,8 @@ Open OME-Zarr (OME-NGFF) images, from a local folder or from an S3 bucket, in
 
 The bundle is pure Python. It reads zarr with the numpy and imagecodecs that ChimeraX
 already ships, and imports its display contracts from [opym](https://github.com/bscott711/opym)
-(`opym.display`: the channel palette with the legacy red remapped to magenta, and the linear 8-bit
-rule; `opym.store`: the processed-store layout key), pinned by commit. opym's base install needs only numpy, so it is installed with `--no-deps`
+(`opym.display`: the channel palette with the legacy red remapped to magenta, and the sqrt 8-bit
+codes; `opym.store`: the processed-store layout key), pinned by commit. opym's base install needs only numpy, so it is installed with `--no-deps`
 and cannot shadow or upgrade ChimeraX's own packages. It needs ChimeraX 1.7 or later (Python 3.10 or
 later) and is tested on ChimeraX 1.12 (Python 3.11, numpy 1.26.4, imagecodecs 2024.6.1).
 
@@ -291,17 +291,17 @@ ChimeraX reads, colours and uploads a time point the first time it is shown. For
   for transparent huge pages is switched off in ChimeraX (it stalled big allocations).
 
 - **8-bit display** (the default; `open x.zarr bits 16` or `CHIMERAX_NGFF_DISPLAY_BITS=16` opts out). Unsigned 16-bit
-  data is shown as `value >> shift`, clipped to 255, with one shift per channel fixed
-  from time point 0 so intensities stay comparable across time (the largest shift that
-  leaves 120 grey levels below the top of the ramp; 0 for data that
-  already fits). This is opym's linear 8-bit rule (`opym.display.to_8bit_linear`), kept linear on
-  purpose: ChimeraX has no decode stage, so the sqrt codes of the other viewers would show
-  non-linearly here. Half the memory (a whole 150-time-point full-resolution series is 132 GB
-  instead of 264 GB, so it fits in RAM) and half the bytes to the GPU (twice as many time
-  points stay resident, uploads take half as long). Image levels, the histogram and
-  thresholds are then in those units (the log line says the divisor per channel); the
-  stored data is untouched. On Cell_001_002 the 8-bit and 16-bit renders of one time point
-  differ by at most 2 of 255 in any pixel.
+  data is shown as the sqrt codes the live viewers use (`opym.display.sqrt_lut`: code =
+  round(255 * sqrt(min(v, vmax) / vmax))), with one `vmax` per channel fixed from time point 0 so
+  intensities stay comparable across time (`opym.display.sqrt_vmax_for` of the channel's coarsest level at
+  t=0: the smallest 2^k - 1 of at least 4095 that is at least twice its maximum). No count collapses to 0
+  and none clips: `tests/chimerax/fidelity.py` counts them over every time point and channel. The image
+  levels are 16 nodes in code space that square the code back (`grid.sqrt_levels`), so brightness is
+  the same linear ramp of counts as the 16-bit display; the volume viewer's histogram and thresholds are
+  in codes (0 to 255) and the log line names the `vmax` per channel. Half the memory (a whole
+  150-time-point full-resolution series is 132 GB instead of 264 GB, so it fits in RAM) and half the
+  bytes to the GPU (twice as many time points stay resident, uploads take half as long). The stored
+  data is untouched.
 
 - **Home view** (the default; `open x.zarr homeview false` or `CHIMERAX_NGFF_HOME_VIEW=0` opts out). ChimeraX starts
   by looking straight down z. Our stores have the coverslip at the high-z end, so the first view
@@ -346,6 +346,31 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_UPLOAD` | `0` (or `off`, `no`, `false`) builds the textures of time points ahead with ChimeraX's own upload on the main thread (about 45 ms per full-resolution 8-bit channel) instead of the pixel-unpack buffers; default on |
 | `CHIMERAX_NGFF_IN_FLIGHT_BIG` | full-resolution blocks (a channel of a time point) read at once; default 4 (two time points of two channels): the scratch mount saturates at about 8 file reads, and cold playback read 1.4 time points/s with 2 blocks in flight, 1.96 with 4 and 1.87 with 8, so more only makes the nearest time point wait |
 | `CHIMERAX_NGFF_IN_FLIGHT` | blocks read at once for smaller blocks (half resolution and below: 54 MB at level 1); default sized by bytes, about 2 GiB in flight, 4 to 8 blocks |
+| `CHIMERAX_NGFF_DECODE_PROCS` | child Python processes that decode the blocks the read-ahead reads from a local store (the viewer's own interpreter then only copies each block, so playback keeps its frame rate while many are read at once); default off (the viewer decodes the blocks itself, as before); set it to e.g. `8` to `32` to decode in child processes (used from 4 on). A remote (S3) store, a mirror, or a child that cannot start (no `opym` in ChimeraX's Python, no interpreter) is read in the viewer, logged once. With the processes serving, up to 16 blocks are read at once whatever `CHIMERAX_NGFF_IN_FLIGHT_BIG` and `CHIMERAX_NGFF_IN_FLIGHT` say, and the quiet cap applies while playing as without the pool. Blocks pass through `/dev/shm` (`ngffdec_<pid>_<n>`, removed after each read and, for a crashed viewer, at the next start) |
+
+### Seeing what playback does: `ngff status` and `ngff trace`
+
+`ngff status [json true] [file PATH]` logs one line per open series: the shown time point and level, which time
+points are ready (all blocks of every shown channel in memory), which are textured, the cache and its limit, reads in
+flight, evictions, the play gate and the player. `json true` also logs the same data as JSON and `file PATH` writes it;
+the command returns the dict, so a script can use `run(session, "ngff status")`. It works with the trace off.
+
+`ngff trace start [PATH] [interval MS] [stall MS] [events true|false]` writes a timeline as JSON lines: a `sample` every
+`interval` ms (default 250, at least 50; every 4th is a heavy one that scans the series), and events: `block` (each read,
+with level, bytes and times), `handed`, `drop`, `evict` (with its cause), `step` / `scrub`, `hold` (a frame the gate
+held), `shown` (with its latency), `stall` (a frame of at least `stall` ms, default 100, with where the time went),
+`gc`, `replan`, `sync_read`, `tex_fill`, `tex_install`, `player`. `PATH` is a `.jsonl` file or a folder (a file named
+by time is made in it); without it the file goes to `~/ngff-trace/` (never the NFS scratch, so a trace cannot add to
+the load it measures). `events false` keeps the samples only. `ngff trace stop` flushes the file, writes a `summary`
+record (and `<file>.summary.json`, rewritten every 30 s so a killed ChimeraX still leaves it) and logs a 5-line digest.
+Segments of `CHIMERAX_NGFF_TRACE_SEG_MB` (default 32) are kept, the newest `CHIMERAX_NGFF_TRACE_KEEP` (default 4), each
+starting with a `meta` record.
+
+For a run started from a script or the desktop icon, `CHIMERAX_NGFF_TRACE=1` (or a folder, or a path ending `.jsonl`)
+starts the same trace at the first series opened and stops it at quit; `CHIMERAX_NGFF_TRACE_MS` and
+`CHIMERAX_NGFF_TRACE_STALL_MS` set the interval and the stall limit. With none of these nothing runs: no timer, no
+thread, no file. Sampling takes about 0.3 ms on the main thread per sample (`trace_cost` in the summary says what it was
+in your run); the file is written by a background thread.
 
 ## Supported
 
@@ -411,6 +436,17 @@ status; also open-to-first-image and, with `NGFF_PLAYBACK_SWITCH=1`, the time to
 `evict.py` (plain Python, `python3 -I
 tests/chimerax/evict.py <store> --level 0 --t 40-59`) drops the chunk files of some time points from the page cache so
 they are read cold again; `playback.py` runs it, after the open and at the level it plays, when `NGFF_PLAYBACK_EVICT=1`.
+
+The measurement harness is four more files in `tests/chimerax/`. `timeline.py` is the hook module `playback.py` and
+`scrub.py` load when `NGFF_TIMELINE=<file.json>` is set: a 100 ms sampler (cache, reads in flight, memory, NFS bytes),
+the time each block was handed to the cache and each eviction with its kind (fine, own region, coarse).
+`scrub.py` is `playback.py`'s sibling for the time slider (`NGFF_SCRUB_MODE=resident|cap|cold`, `NGFF_SCRUB_OUT=<file>`):
+jumps and 30 per second drags, with the time to the first frame that shows the target. `summarize.py` (standard library
+only: `python3 -I tests/chimerax/summarize.py <run.json>... [--check KEY<=VALUE ...]`) prints the tables and a JSON line
+of named metrics and exits 1 when a check fails; `--w0a <folder>` checks it against the recorded wave-0 runs.
+`measure.sh <case> <out-dir>` runs one named case (`cold100`, `warm20`, `scrub-resident`, ...) the same way every time
+against an isolated install (`NGFF_ISO`), inside the NFS and GPU locks (`NGFF_LOCK_DIR`), and keeps the raw files and
+the host's load and free memory; its header lists the cases.
 
 ## License
 

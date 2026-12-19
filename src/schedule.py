@@ -15,6 +15,7 @@ one just shown last), and the others after them.
 
 BEHIND_WEIGHT = 2.0
 PLAYING_STREAK = 3
+STREAM_FRAMES = 8  # time points of a loop longer than the cache that are read ahead while it plays
 
 
 class Direction:
@@ -83,10 +84,76 @@ def _score(t, cur, direction, nt):
     return float(d) if d >= 0 else -d * BEHIND_WEIGHT
 
 
-def wanted(cur, direction, nt, capacity, loop=None):
-    """The time points to keep ready, most urgent first; at most `capacity` of them."""
+def wanted(cur, direction, nt, capacity, loop=None, forward_first=False):
+    """The time points to keep ready, most urgent first; at most `capacity` of them.
+
+    With `forward_first` (idle read-ahead of a series that fits) every time point comes by how
+    many steps ahead it is, wrapping round the series (or round the loop first), the ones just
+    behind the shown one last.
+    """
     if nt <= 0 or capacity <= 0:
         return []
+    if forward_first:
+        if in_loop(cur, loop):
+            n = loop[1] - loop[0] + 1
+
+            def key(t):
+                if in_loop(t, loop):
+                    return score(t, cur, direction, nt, loop)
+                return n + ((t - cur) * direction) % nt
+        else:
+            def key(t):
+                return ((t - cur) * direction) % nt
+        return sorted(range(nt), key=key)[:min(capacity, nt)]
     ranked = sorted(range(nt), key=lambda t: (score(t, cur, direction, nt, loop),
                                               -offset(t, cur, nt) * direction))
     return ranked[:min(capacity, nt)]
+
+
+def resident_plan(cur, direction, nt, capacity, loop=None, stream=STREAM_FRAMES):
+    """The time points to keep for a loop longer than `capacity`, or None when it fits.
+
+    Going round such a loop with the plan of `wanted` evicts the time point needed next (the cache
+    holds the `capacity` nearest ahead, and the one just behind the window is the next to be asked
+    for after the wrap). So a fixed part of the loop stays: the first `capacity - stream - 1` time
+    points counted from the loop's start in the direction of travel (the resident set), and the
+    rest of the loop is streamed through the other `stream + 1` places. The plan is, most urgent
+    first: `cur`, the next `stream` time points of the loop ahead of it that are not resident
+    (counted round the loop), then the resident ones by steps ahead. It has `capacity` entries at
+    most. None also when `cur` is not in the loop (the plan of `wanted` is used until it is).
+    """
+    if nt <= 0 or capacity <= 0:
+        return None
+    first, last = loop if loop is not None else (0, nt - 1)
+    n = last - first + 1
+    if n <= capacity or not first <= cur <= last:
+        return None
+    stream = max(0, min(stream, capacity // 4))
+    resident = capacity - stream - 1
+    # position p of a time point along the direction of travel from the loop's start
+    if direction >= 0:
+        def pos(t):
+            return t - first
+
+        def time_at(p):
+            return first + p
+    else:
+        def pos(t):
+            return last - t
+
+        def time_at(p):
+            return last - p
+    here = pos(cur)
+    plan = [cur]
+    streamed = 0
+    for k in range(1, n):
+        p = (here + k) % n
+        if p >= resident:
+            plan.append(time_at(p))
+            streamed += 1
+            if streamed == stream:
+                break
+    plan.extend(time_at((here + k) % n) for k in range(1, n) if (here + k) % n < resident)
+    return plan
+
+

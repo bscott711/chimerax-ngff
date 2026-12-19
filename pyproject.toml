@@ -48,6 +48,20 @@ open = [
     { type = "fetch", name = "s3", is-default = true, synopsis = "OME-Zarr on S3 (s3://bucket/key.ome.zarr)", example-ids = "//bucket/cell.ome.zarr" },
 ]
 
+# Commands: `ngff status` (what the open series are doing) and `ngff trace start|stop` (a timeline
+# file of the playback machinery); `register_command` in src/__init__.py dispatches on the name.
+[chimerax.command."ngff status"]
+category = "Volume Data"
+description = "Show what the open NGFF series are doing: cache, reads, gate, player"
+
+[chimerax.command."ngff trace start"]
+category = "Volume Data"
+description = "Write a timeline of the NGFF playback machinery to a file"
+
+[chimerax.command."ngff trace stop"]
+category = "Volume Data"
+description = "Stop the NGFF trace and write its summary"
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

@@ -7,6 +7,13 @@ class _NGFFBundleAPI(BundleAPI):
     api_version = 1
 
     @staticmethod
+    def register_command(bi, ci, logger):
+        # `ngff status`, `ngff trace start`, `ngff trace stop`: one pyproject table each
+        from . import command
+
+        command.register(ci.name, logger)
+
+    @staticmethod
     def run_provider(session, name, mgr, **kw):
         if name == "s3":  # the fetch provider: the lower-cased database name of s3://...
             from chimerax.open_command import FetcherInfo

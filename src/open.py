@@ -37,7 +37,7 @@ def open_ngff(session, path, file_name, series=None, bits=None, homeview=None, a
     """Open an OME-Zarr store (a local folder or an s3:// URL) as volumes; returns (models,
     status message).
 
-    Unsigned 16-bit data is shown as 8-bit (value >> a per-channel shift) unless bits=16 (or
+    Unsigned 16-bit data is shown as 8-bit (sqrt codes, a per-channel vmax) unless bits=16 (or
     CHIMERAX_NGFF_DISPLAY_BITS=16): half the memory and half the bytes to the GPU, so twice
     as many time points stay resident. The camera starts at the lab's home view (the one napari
     opens with; see homeview.py) unless homeview=false or CHIMERAX_NGFF_HOME_VIEW=0. A channel alignment saved
@@ -299,8 +299,7 @@ def describe(image, name):
     parts.append(chans)
     parts.append(f"voxel size {sx:g} x {sy:g} x {sz:g} {unit}")
     parts.append(str(image.levels[0].array.dtype.newbyteorder("=").name))
-    if image.display_shifts and any(sh is not None for sh in image.display_shifts):
-        shown = ", ".join(f"{ch.label or f'channel {c}'} / {2 ** sh}"
-                          for c, (ch, sh) in enumerate(zip(image.channels, image.display_shifts)))
-        parts.append(f"shown as 8-bit (values {shown})")
+    if image.display_vmax and any(vm is not None for vm in image.display_vmax):
+        shown = ", ".join(str(vm) for vm in image.display_vmax if vm is not None)
+        parts.append(f"8-bit display (sqrt, vmax {shown})")
     return ", ".join(parts)
