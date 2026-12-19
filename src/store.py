@@ -99,6 +99,25 @@ def read_attributes(path):
 # Decoded-chunk cache
 
 
+class _IO:
+    """Every encoded byte read from storage by this process (all threads, the main thread's
+    synchronous reads included): the wire figure of `ngff status` and the trace. Sharded stores
+    count the inner chunks, not the shard index."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.bytes = 0
+        self.chunks = 0
+
+    def add(self, n):
+        with self._lock:
+            self.bytes += n
+            self.chunks += 1
+
+
+IO = _IO()
+
+
 class ChunkCache:
     """Thread-safe LRU of decoded chunks, bounded in bytes."""
 
@@ -186,54 +205,21 @@ def _scratch_buffer(n):
     return buf[:n]
 
 
-_SHIFT_SLAB = 2**23  # elements of the scratch copy held per call: one whole chunk of up to 16 MiB
-# np.clip with Python int limits becomes np.minimum on numpy 2, which is several times slower on
-# uint16 than the clip loop that numpy scalar limits keep.
-_ZERO, _MAX8 = np.uint16(0), np.uint16(255)
+def lut_into(src, dst, lut):
+    """dst (uint8) = lut[src] for an unsigned 16-bit src of the same shape, lut a 65536-entry table.
 
-
-def _scratch_16(n):
-    """This thread's reusable n-element uint16 array, grown as needed (not zeroed)."""
-    buf = getattr(_scratch, "buf16", None)
-    if buf is None or buf.size < n:
-        buf = _scratch.buf16 = np.empty(n, np.uint16)
-    return buf[:n]
-
-
-def eight_bit_into(src, dst, shift):
-    """dst (uint8) = min(src >> shift, 255) for an unsigned 16-bit src of the same shape.
-
-    The values opym.display.to_8bit_linear(src, shift) gives, with no allocation per call (it
-    allocates an output and temporaries, four passes over the data): when no value reaches
-    256 << shift (the usual case: the shift is chosen so that the brightest values fit) the shift
-    is cast straight into dst, one pass after a read-only maximum; else the shift goes to a
-    per-thread scratch array and a clip casts it into dst. Each numpy call gives up and takes
-    back the GIL, which is costly with many threads converting at once (slabs of 8 planes made
-    them twice as slow), so a chunk takes two or three big calls. dst is often a strided view of
-    a block (a chunk cut off at the edge); casting into it was faster than any extra copy in
-    the real read, though not in a test of the conversion alone.
+    The codes opym.display.to_8bit_sqrt(src, vmax) gives (lut = opym.display.sqrt_lut(vmax)),
+    by fancy indexing, which numpy runs in small buffers that stay in the cache. np.take turns
+    the uint16 indices into a whole int64 array first (8 times the chunk: 32 MB for a chunk of 4M
+    values), which with every decode thread converting at once is bound by memory: 8.5 against
+    15 G values/s on 32 threads (numpy 1.26, 2026-12-19), and it made playback of warm data 2.4
+    times slower than the shift this replaced. The result (a uint8 chunk) is copied into dst, so a
+    big-endian src (a store written that way) and a strided dst (a chunk cut off at the edge of a
+    block) need no copy of their own.
     """
-    if src.dtype != np.dtype(np.uint16):  # stored big-endian: byte-swap to native values
-        src = src.astype(np.uint16)
     if src.size == 0:
         return
-    if not shift:
-        np.clip(src, _ZERO, _MAX8, out=dst, casting="unsafe")
-    elif int(src.max()) < 256 << shift:
-        np.right_shift(src, shift, out=dst, casting="unsafe")
-    else:
-        if src.ndim == 0:
-            src, dst = src.reshape(1), dst.reshape(1)
-        # split along the first axis longer than 1 (a chunk is (1, 1, z, y, x)) if it is big
-        axis = next((i for i, n in enumerate(src.shape) if n > 1), 0)
-        per_plane = max(1, src.size // src.shape[axis])
-        step = max(1, _SHIFT_SLAB // per_plane)
-        for i in range(0, src.shape[axis], step):
-            sl = (slice(None),) * axis + (slice(i, i + step),)
-            part = src[sl]
-            work = _scratch_16(part.size).reshape(part.shape)
-            np.right_shift(part, shift, out=work)
-            np.clip(work, _ZERO, _MAX8, out=dst[sl], casting="unsafe")
+    dst[...] = lut[src]
 
 
 def no_hugepage_stalls():
@@ -586,11 +572,12 @@ class ZarrArray:
             raise ZarrError(f"{where}: decoded {len(data)} bytes, expected {n}")
         return np.frombuffer(data, self.dtype).reshape(self.chunks, order=self._order)
 
-    def _read_unit(self, index, scratch=False):
+    def _read_unit(self, index, scratch=False, tally=None):
         """Decoded read unit (chunk or inner chunk) at index, or None when missing.
 
         scratch=True may return an array over this thread's reusable buffer: it is valid only
-        until this thread decodes the next chunk with scratch=True.
+        until this thread decodes the next chunk with scratch=True. A list passed as `tally`
+        gets the encoded size of the chunk read (not of an inner chunk of a shard).
         """
         if self._shard is not None:
             return self._read_inner_chunk(index)
@@ -598,6 +585,9 @@ class ZarrArray:
         data = self._store.read(self._skey(rel))  # the whole local hot path: one open + read
         if data is None:
             return None
+        IO.add(len(data))
+        if tally is not None:
+            tally.append(len(data))
         path = os.path.join(self.path, rel) if self._local else self.path + "/" + rel
         if self.zarr_format == 2:
             return self._decode_v2(data, path, scratch)
@@ -661,20 +651,22 @@ class ZarrArray:
             raise ZarrError(f"{path}: shard disappeared while reading inner chunk {inner}")
         if len(data) != nbytes:
             raise ZarrError(f"{path}: inner chunk {inner} is truncated")
+        IO.add(len(data))
         return self._pipeline.decode(data, f"{path} inner chunk {inner}")
 
-    def read_chunk(self, index, cache=True, scratch=False):
+    def read_chunk(self, index, cache=True, scratch=False, tally=None):
         """Decoded read unit at index (read-only), or None when missing.
 
         Chunks are kept in the shared cache unless cache is False (used by prefetch, whose
         blocks are cached whole by ChimeraX). scratch=True (with cache False) lets the chunk
         live in a per-thread buffer that the next scratch read on this thread overwrites: use
-        it only to copy the chunk out at once.
+        it only to copy the chunk out at once. A list passed as `tally` gets the encoded size of the
+        chunk when it is read from storage (nothing when it comes from the chunk cache).
         """
         key = (self.path, tuple(index))
         a = CHUNK_CACHE.get(key)
         if a is None:
-            a = self._read_unit(index, scratch and not cache)
+            a = self._read_unit(index, scratch and not cache, tally)
             if a is None:
                 return None
             a.flags.writeable = False
@@ -717,7 +709,8 @@ class ZarrArray:
         shape; values are cast to its dtype. Chunks are decoded in parallel; missing
         chunks give fill_value. A dict passed as `report` gets "chunks" (how many the region
         touches) and "missing" (how many of those are not in the store; zarr writers skip
-        chunks that are all fill_value, so some missing is normal).
+        chunks that are all fill_value, so some missing is normal) and "bytes" (the encoded
+        bytes read from storage for them; None for a sharded array).
         background=True decodes on the prefetch pool and leaves the chunk cache alone.
         convert, a function (src, dst), replaces the plain cast of each chunk's part of the
         region into out: it must write the converted src (a read-only view of a decoded chunk,
@@ -741,7 +734,7 @@ class ZarrArray:
             parts = task
             index = tuple(p[0] for p in parts)
             out_sl = tuple(p[2] for p in parts)
-            a = self.read_chunk(index, cache=not background, scratch=background)
+            a = self.read_chunk(index, cache=not background, scratch=background, tally=tally)
             if a is None:
                 out[out_sl] = fill
                 absent.append(index)
@@ -752,6 +745,7 @@ class ZarrArray:
 
         tasks = list(itertools.product(*plans))
         absent = []
+        tally = [] if report is not None else None
         if len(tasks) == 1:
             one(tasks[0])
         else:
@@ -760,6 +754,7 @@ class ZarrArray:
         if report is not None:
             report["chunks"] = len(tasks)
             report["missing"] = len(absent)
+            report["bytes"] = None if self._shard is not None else sum(tally)
         return out
 
 

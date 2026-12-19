@@ -1,6 +1,7 @@
 """player: the gate that keeps the series player from reading on the main thread, and the
 prefetcher's readiness check it asks (no ChimeraX needed)."""
 
+import gc
 import sys
 import types
 
@@ -142,6 +143,80 @@ def test_a_failing_prefetcher_does_not_stop_the_player():
     assert player.player_allows(p, 2)
     warnings = [x for x in p.session.logger.lines if x[0] == "warning"]
     assert len(warnings) == 1
+
+
+# -- Gate counters: holds by cause, waits (W0b B3) ----------------------------------------------
+
+
+def test_gate_counts_holds_by_cause_and_waits():
+    g = player.Gate(timeout_s=5.0)
+    assert not g.allow(3, False, 0.0)
+    g.hold("blocks")
+    assert not g.allow(3, False, 0.1)
+    g.hold("blocks")
+    assert g.cause == "blocks"
+    assert g.allow(3, True, 0.2) and g.cause is None
+    assert not g.allow(4, False, 0.3)
+    g.hold("texture")
+    assert g.allow(4, True, 0.4)
+    assert g.holds == {"blocks": 2, "texture": 1} and g.waits == 2 and g.timed_out == 0
+
+
+def test_a_timeout_counts_once_and_is_not_a_hold():
+    g = player.Gate(timeout_s=1.0)
+    assert not g.allow(3, False, 0.0)
+    g.hold("blocks")
+    assert not g.allow(3, False, 0.5)
+    g.hold("blocks")
+    assert g.allow(3, False, 1.5)  # timed out: let through
+    assert (g.timed_out, g.waits, g.holds["blocks"], g.cause) == (1, 1, 2, None)
+
+
+def test_gates_are_registered_weakly():
+    g = player.Gate()
+    assert g in player.GATES
+    del g
+    gc.collect()
+    assert all(isinstance(x, player.Gate) for x in player.GATES)
+
+
+class Asked:
+    """A prefetcher for player_allows that says no with a cause in `_why`."""
+
+    def __init__(self, series, why):
+        self.series, self.closed, self.why, self.answer = series, False, why, False
+
+    def ready(self, t):
+        if not self.answer:
+            self._why = self.why
+        return self.answer
+
+
+def test_player_allows_counts_the_cause_of_the_first_prefetcher_that_says_no():
+    s1, s2 = object(), object()
+    a, b = Asked([s1], "blocks"), Asked([s2], "texture")
+    p = types.SimpleNamespace(
+        session=types.SimpleNamespace(ngff_prefetchers=[a, b], logger=None), series=[s1, s2]
+    )
+    assert not player.player_allows(p, 5, now=0.0)
+    assert not player.player_allows(p, 5, now=0.1)
+    a.answer = True
+    assert not player.player_allows(p, 5, now=0.2)
+    gate = p.__dict__["_ngff_gate"]
+    assert gate.holds == {"blocks": 2, "texture": 1} and gate.waits == 1 and gate.cause == "texture"
+    b.answer = True
+    assert player.player_allows(p, 5, now=0.3)
+    assert gate.cause is None
+
+
+def test_a_prefetcher_without_a_cause_counts_as_blocks():
+    s = object()
+    pf = types.SimpleNamespace(series=[s], closed=False, ready=lambda t: False)
+    p = types.SimpleNamespace(
+        session=types.SimpleNamespace(ngff_prefetchers=[pf], logger=None), series=[s]
+    )
+    assert not player.player_allows(p, 1, now=0.0)
+    assert p.__dict__["_ngff_gate"].holds == {"blocks": 1, "texture": 0}
 
 
 # -- Prefetcher.ready --------------------------------------------------------------------------

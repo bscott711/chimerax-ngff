@@ -15,18 +15,19 @@ Physical units are kept as given (micrometres stay micrometres), as ChimeraX's o
 OME-TIFF reader does.
 """
 
+import functools
 import math
 import os
 import posixpath
 import stat
 
 import numpy as np
-from opym.display import CHANNEL_COLORS, color_rgb, normalize_color, to_8bit_linear
+from opym.display import CHANNEL_COLORS, color_rgb, normalize_color, sqrt_lut
 from opym.store import LAYOUT_KEY
 
 from . import storage
 from .storage import StorageError
-from .store import ZarrArray, ZarrError, cast_fill, eight_bit_into, node_info, read_attributes
+from .store import ZarrArray, ZarrError, cast_fill, lut_into, node_info, read_attributes
 
 
 class NGFFError(ValueError):
@@ -73,7 +74,7 @@ class Image:
         self.levels = levels
         self.channels = channels
         self.warnings = warnings
-        self.display_shifts = None  # per channel, set when shown as 8-bit (see grid.image_grids)
+        self.display_vmax = None  # per channel, set when shown as 8-bit sqrt codes (see grid.image_grids)
         self.channel_offsets = {}  # channel -> (x, y, z) origin shift in the axes' unit (see alignment.py)
         self._classify_axes()
         self.value_type = chimerax_value_type(levels[0].array.dtype)
@@ -193,14 +194,14 @@ class Image:
     # -- reading ------------------------------------------------------------
 
     def read_block(self, k, t, c, ijk_origin, ijk_size, ijk_step, background=False,
-                   report=None, shift=None, out=None):
+                   report=None, vmax=None, out=None):
         """Region of level k at time t, channel c, as a (nk, nj, ni) array of value_type.
 
         background=True reads on the prefetch pool without touching the chunk cache. A dict
         passed as `report` is filled in as ZarrArray.read describes.
-        shift (for unsigned 16-bit data) returns the block as uint8 of value >> shift clipped
-        to 255, exactly opym.display.to_8bit_linear(block, shift), but converted chunk by chunk
-        into the result, so the 16-bit block is never held.
+        vmax (for unsigned 16-bit data) returns the block as uint8 sqrt codes, exactly
+        opym.display.to_8bit_sqrt(block, vmax), but converted chunk by chunk into the result, so
+        the 16-bit block is never held.
         out, a C-contiguous array of the result's shape and dtype, is filled and returned
         instead of a new array (the memory of a block that is no longer needed can be reused).
 
@@ -212,9 +213,9 @@ class Image:
         arr = self.levels[k].array
         dims = self.level_size(k)
         counts = [1 + (int(s) - 1) // int(st) for s, st in zip(ijk_size, ijk_step)]
-        if shift is not None and self.value_type != np.dtype(np.uint16):
-            raise ValueError(f"shift needs unsigned 16-bit data, not {self.value_type}")
-        dtype = self.value_type if shift is None else np.dtype(np.uint8)
+        if vmax is not None and self.value_type != np.dtype(np.uint16):
+            raise ValueError(f"vmax needs unsigned 16-bit data, not {self.value_type}")
+        dtype = self.value_type if vmax is None else np.dtype(np.uint8)
         if out is None:
             out = np.empty(counts[::-1], dtype)
         elif out.shape != tuple(counts[::-1]) or out.dtype != dtype or not out.flags.c_contiguous:
@@ -222,9 +223,10 @@ class Image:
                              f"{tuple(counts[::-1])}, not {out.dtype} {out.shape}")
         fill = cast_fill(arr.fill_value, self.value_type)
         convert = None
-        if shift is not None:
-            fill = to_8bit_linear(np.full(1, fill, self.value_type), shift)[0]
-            convert = _eight_bit_converter(shift)
+        if vmax is not None:
+            lut = sqrt_codes(vmax)
+            fill = lut[int(fill)]
+            convert = _eight_bit_converter(lut)
         valid = []
         for o, st, n, dim in zip(ijk_origin, ijk_step, counts, dims):
             o, st = int(o), int(st)
@@ -263,14 +265,23 @@ class Image:
         return view.transpose(np.argsort(cur + others))
 
 
-def _eight_bit_converter(shift):
-    """ZarrArray.read `convert` function: src >> shift clipped to 255, into the uint8 dst.
+@functools.lru_cache(maxsize=8)
+def sqrt_codes(vmax):
+    """opym.display.sqrt_lut(vmax), built once per vmax (65536 uint8: a few tenths of a millisecond
+    of numpy, but every block of a channel and every decode thread uses it). Read-only."""
+    lut = sqrt_lut(vmax)
+    lut.flags.writeable = False
+    return lut
 
-    store.eight_bit_into: the values opym's to_8bit_linear gives (it works value by value, so
-    the result is the one it gives on the whole block), without its allocations and extra passes.
+
+def _eight_bit_converter(lut):
+    """ZarrArray.read `convert` function: lut[src] into the uint8 dst.
+
+    store.lut_into: the codes opym's to_8bit_sqrt gives (it works value by value, so the result
+    is the one it gives on the whole block), without its allocations.
     """
     def convert(src, dst):
-        eight_bit_into(src, dst, shift)
+        lut_into(src, dst, lut)
     return convert
 
 

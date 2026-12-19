@@ -1071,7 +1071,9 @@ def test_the_pool_is_taken_out_of_the_video_memory_budget(prefetch, monkeypatch,
     pf = window(prefetch, monkeypatch, gl, cap=48 * GIB)
     block = pf._frame_bytes // 2
     assert pf._pool_n == 3 and pf._uploader.pool_limit == 3
-    assert pf._gpu_frames == int((48 * GIB - 3 * block) // pf._frame_bytes)
+    # the pool and the buffers held back for upload_now (one two-channel frame) are counted
+    assert pf._uploader.sync_reserve == 2
+    assert pf._gpu_frames == int((48 * GIB - 5 * block) // pf._frame_bytes)
     assert pf._upload_active()
 
 
@@ -1272,7 +1274,8 @@ def test_the_pool_is_warmed_with_the_buffers_of_the_biggest_block(prefetch, gl, 
         pf._warm_pool()
     big_buffer = upload.part_bytes((463, 1536, 637), 1)
     sizes = [b.nbytes for b in pf._uploader.pool]
-    assert sizes == [big_buffer] * pf._uploader.pool_limit  # all of them, all mapped once
+    assert sizes == [big_buffer] * (pf._uploader.pool_limit + pf._uploader.sync_reserve)  # all
+    # of them (the reserve of a frame too), all mapped once
     assert all(b.warm for b in pf._uploader.pool)
     made = gl.pbo_creates
     for _ in range(10):
@@ -1625,3 +1628,358 @@ def test_the_textures_stay_when_only_the_time_point_changes(prefetch, gl, monkey
     pf._requests = {0: (0, (4, 4, 4), OLD_REGION)}
     pf._replan((1, ((0, True, OLD_REGION),)))
     assert all(v._image is not None and not v.old.deleted for v in pf.series[0].maps)
+
+
+# -- a miss of a block in memory goes through the buffers (upload_now) ------------------------------
+
+
+def warmed(up, n=1, shape=(6, 5, 4)):
+    for _ in range(n):
+        assert up.warm(int(np.prod(shape)))
+    up._cold_left = upload.COLD_MAPS_PER_TICK
+
+
+def test_upload_now_with_a_warm_free_buffer_returns_the_texture_and_uploads_in_the_call(gl, up):
+    warmed(up)
+    b = block(1)
+    tex = up.upload_now((0, 0), b)
+    assert tex is not None
+    assert gl.uploads == [(tex.id, 0, b.shape)]  # sent in the same call
+    assert np.array_equal(gl.textures[tex.id], b)
+    assert len(gl.fences) == 1 and gl.mapped == set()
+    assert gl.threads == {MAIN}
+
+
+def test_upload_now_passes_the_linear_flag_to_the_texture(gl, up):
+    warmed(up)
+    assert up.upload_now((0, 0), block(), linear=False).linear is False
+
+
+def test_upload_now_with_no_warm_free_buffer_returns_none_and_maps_nothing(gl, up):
+    maps = gl.calls.count("map")
+    assert up.upload_now((0, 0), block()) is None  # no buffer at all
+    up.begin((0, 0), block())  # a cold buffer, mapped by begin
+    run_until_done(up)
+    up.pool[0].warm = False
+    assert up.upload_now((0, 1), block()) is None  # a buffer that was never mapped
+    assert gl.calls.count("map") == maps + 1  # only begin's map
+    assert gl.calls.count("alloc_texture") == 1 and len(gl.uploads) == 1
+    assert [b.busy for b in up.pool] == [False]
+
+
+def test_upload_now_leaves_buffers_of_another_size_and_busy_ones_alone(gl, up):
+    warmed(up, shape=(2, 2, 2))
+    assert up.upload_now((0, 0), block()) is None  # warm, but too small
+    warmed(up)
+    up.pool[-1].busy = True
+    assert up.upload_now((0, 0), block()) is None
+    assert gl.uploads == [] and gl.calls.count("alloc_texture") == 0
+
+
+def test_the_buffers_of_upload_now_return_after_the_fence_signals_in_advance():
+    gl = FakeGL(fence_polls=2)
+    up = upload.Uploader(gl, workers=3, pool_limit=2)
+    try:
+        warmed(up)
+        tex = up.upload_now((0, 0), block())
+        buf = up.pool[0]
+        assert buf.busy and up.entries and up.entries[0].sync
+        for _ in range(2):
+            assert up.advance() == []
+            assert buf.busy and up.entries  # the fence has not signalled
+        assert up.advance() == []  # signalled: the buffer is back, nothing handed on
+        assert not buf.busy and up.entries == []
+        assert tex.id in gl.textures  # the texture is the caller's
+        assert up.pending_bytes() == 0
+    finally:
+        up.close()
+
+
+def test_a_sync_texture_survives_cancel_and_close(gl, up):
+    warmed(up)
+    tex = up.upload_now((0, 0), block())
+    up.cancel(lambda item: False)
+    assert tex.id in gl.textures and up.entries
+    up.close()
+    assert tex.id in gl.textures and all(not b.busy for b in up.pool)
+
+
+def test_upload_now_of_a_big_block_takes_a_buffer_per_slab(gl, up, parts):
+    up.set_pool_limit(3)
+    for _ in range(3):
+        assert up.warm(90)
+        up._cold_left = upload.COLD_MAPS_PER_TICK
+    b = big(2)
+    tex = up.upload_now((0, 0), b)
+    assert tex is not None and len(gl.uploads) == 3
+    assert np.array_equal(gl.textures[tex.id], b)
+    assert up.upload_now((0, 1), b) is None  # no buffers left
+
+
+def test_a_gl_error_in_upload_now_returns_none_and_leaves_the_pool_unchanged(gl, up):
+    warmed(up)
+    pool = list(up.pool)
+    gl.error = 0x502
+    assert up.upload_now((0, 0), block()) is None
+    assert up.pool == pool and not up.pool[0].busy and up.entries == []
+    assert gl.textures == {} and gl.mapped == set() and gl.fences == {}
+    assert up.disabled is None
+    assert up.upload_now((0, 0), block()) is not None  # the error was drained
+
+
+def test_a_failing_unmap_upload_in_upload_now_returns_none_and_cleans_up(gl, up):
+    warmed(up)
+    gl.fail["unmap_upload"] = RuntimeError("lost")
+    assert up.upload_now((0, 0), block()) is None
+    assert not up.pool[0].busy and up.entries == [] and gl.textures == {} and gl.mapped == set()
+
+
+def test_upload_now_does_nothing_once_the_path_is_off_or_for_other_types(gl, up):
+    warmed(up)
+    assert up.upload_now((0, 0), block(dtype=np.float32)) is None
+    up._fail("test")
+    assert up.upload_now((0, 0), block()) is None
+
+
+def test_the_prefetcher_gives_upload_now_the_item_of_the_volume(prefetch, gl):
+    pf = make(prefetch, gl, pool=2)
+    warmed(pf._uploader)
+    volume = pf.series[1].maps[3]
+    tex = pf.upload_now(volume._image, block(), True)
+    assert tex is not None and pf.sync_uploads == 1
+    assert pf._uploader.entries[0].item == (1, 3)
+    assert pf.upload_now(types.SimpleNamespace(), block(), True) is None  # not of this series
+    assert pf.sync_uploads == 1
+
+
+def test_the_prefetcher_does_not_upload_now_when_the_path_is_not_active(prefetch, gl):
+    pf = make(prefetch, gl, pool=2)
+    warmed(pf._uploader)
+    volume = pf.series[0].maps[0]
+    pf._pool_n = 0  # the forced small video memory budget: no pool
+    assert pf.upload_now(volume, block(), True) is None
+    pf._pool_n = 2
+    pf.closed = True
+    assert pf.upload_now(volume, block(), True) is None
+    assert gl.uploads == [] and pf.sync_uploads == 0
+
+
+# -- render.py: the planes take the texture of a miss ------------------------------------------------
+
+
+class FakeImage3d:
+    class BlendedImage:
+        pass
+
+
+def fake_planes(prefetchers, linear=True):
+    data = block()
+    data_obj = types.SimpleNamespace(
+        file_type="ngff", matrix=lambda origin, size, step: data[: size[2], : size[1], : size[0]]
+    )
+    ir = types.SimpleNamespace(
+        _rendering_options=types.SimpleNamespace(colormap_on_gpu=True, linear_interpolation=linear),
+        _data=data_obj,
+        _texture_region=((0, 0, 0), (3, 4, 5), (1, 1, 1)),
+        _session=types.SimpleNamespace(
+            ngff_prefetchers=prefetchers,
+            main_view=types.SimpleNamespace(
+                render=types.SimpleNamespace(make_current=lambda: None)
+            ),
+        ),
+    )
+    return types.SimpleNamespace(_image_render=ir, texture=None), data
+
+
+def fake_texture(linear=True):
+    return types.SimpleNamespace(
+        linear_interpolation=linear,
+        set_linear_interpolation=lambda v: None,
+        unbind_texture=lambda: None,
+    )
+
+
+def test_render_installs_the_texture_of_a_miss_in_the_planes():
+    from cxngff import render
+
+    asked = []
+    tex = fake_texture()
+
+    def upload_now(volume, blk, linear):
+        asked.append((volume, blk.shape, linear))
+        return tex
+
+    planes, data = fake_planes([types.SimpleNamespace(upload_now=upload_now)])
+    assert render.upload_now(planes, FakeImage3d)
+    assert planes.texture is tex and asked == [(planes._image_render, data.shape, True)]
+
+
+def test_render_falls_back_to_stock_when_no_prefetcher_gives_a_texture():
+    from cxngff import render
+
+    none = types.SimpleNamespace(upload_now=lambda *a: None)
+    planes, _ = fake_planes([none, none])
+    assert not render.upload_now(planes, FakeImage3d) and planes.texture is None
+    planes, _ = fake_planes([])
+    assert not render.upload_now(planes, FakeImage3d)
+
+
+def test_render_turns_the_path_off_after_three_failures(monkeypatch):
+    from cxngff import render
+
+    monkeypatch.setattr(render, "_sync_errors", 0)
+
+    def boom(*a):
+        raise RuntimeError("gl")
+
+    planes, _ = fake_planes([types.SimpleNamespace(upload_now=boom)])
+    for _ in range(3):
+        assert not render.upload_now(planes, FakeImage3d)
+    good = types.SimpleNamespace(upload_now=lambda *a: fake_texture())
+    planes, _ = fake_planes([good])
+    assert not render.upload_now(planes, FakeImage3d)  # off now: stock
+
+
+# -- buffers held back for upload_now (the sync reserve) --------------------------------------------
+
+
+def reserved(gl, limit=3, reserve=2, free=5):
+    """Uploader with a pool of `free` warm free buffers of 90 bytes, limit/reserve as given."""
+    up = upload.Uploader(gl, workers=2, pool_limit=limit)
+    up.sync_reserve = reserve
+    for _ in range(free):
+        assert up.warm(90)
+        up._cold_left = upload.COLD_MAPS_PER_TICK
+    return up
+
+
+def test_the_reserve_is_kept_from_begin_and_open_to_upload_now(gl, parts):
+    up = reserved(gl)
+    four, two = block(1, shape=(10, 6, 5)), block(2, shape=(6, 6, 5))
+    assert upload.part_count(four.shape, 1) == 4 and upload.part_count(two.shape, 1) == 2
+    assert up.begin((0, 0), four) == "full"  # 5 warm free: 4 taken would leave 1 of the 2
+    assert up.entries == [] and all(not b.busy for b in up.pool) and gl.textures == {}
+    tex = up.upload_now((0, 1), two)  # may take reserved ones
+    assert tex is not None and np.array_equal(gl.textures[tex.id], two)
+    assert sum(b.busy for b in up.pool) == 2
+    up.close()
+
+
+def test_begin_may_take_what_leaves_the_reserve(gl, parts):
+    up = reserved(gl)
+    assert up.begin((0, 0), block(1, shape=(6, 6, 5))) == "started"  # 2 of 5: 3 left
+    assert up.begin((0, 1), block(2, shape=(6, 6, 5))) == "full"  # 2 more would leave 1
+    assert sum(b.busy for b in up.pool) == 2
+    up.close()
+
+
+def test_begin_never_makes_a_buffer_beyond_the_pool_limit(gl, parts):
+    up = reserved(gl, limit=2, reserve=2, free=0)
+    assert up.begin((0, 0), block(1, shape=(6, 6, 5))) == "started"  # two new buffers
+    assert up.begin((0, 1), block(2, shape=(6, 6, 5))) == "full"  # a third would grow the reserve
+    assert len(up.pool) == 2 and gl.pbo_creates == 2
+    up.close()
+
+
+def test_begin_takes_a_warm_buffer_first_and_leaves_the_reserve_free(gl, parts):
+    up = reserved(gl, limit=3, reserve=2, free=3)  # three warm buffers
+    cold = upload._Buffer(gl.new_pbo(90), 90)
+    up.pool.append(cold)
+    assert up.begin((0, 0), block(1, shape=(6, 6, 5))) == "started"  # two warm ones, not the cold
+    assert not cold.busy and sum(b.warm and b.busy for b in up.pool) == 2
+    assert sum(1 for b in up.pool if not b.busy) == 2  # what is left is free for upload_now
+    up.close()
+
+
+def test_begin_may_use_every_buffer_up_to_the_limit_when_the_pool_holds_no_more(gl, parts):
+    """Fails with a begin that holds `sync_reserve` warm buffers back from the pool itself: the
+    pool held as many warm buffers as the limit (it is warmed above that only while idle) and the
+    reserve was most of it, so a replay of a loop played from a cold pool uploaded ahead at about
+    half of what it did without the reserve (cold100 pass 2: 8.8 fps, 244 holds, against 16.3)."""
+    up = reserved(gl, limit=3, reserve=2, free=3)
+    assert len(up.pool) == 3 and all(b.warm for b in up.pool)
+    assert up.begin((0, 0), block(1, shape=(7, 6, 5))) == "started"  # three parts: all of them
+    assert sum(b.busy for b in up.pool) == 3 and len(up.pool) == 3
+    assert up.begin((0, 1), block(2, shape=(3, 6, 5))) == "full"  # the limit
+    up.close()
+
+
+def test_the_buffers_above_the_limit_stay_free_for_upload_now(gl, parts):
+    up = reserved(gl, limit=3, reserve=2, free=5)
+    assert up.begin((0, 0), block(1, shape=(7, 6, 5))) == "started"
+    assert up.begin((0, 1), block(2, shape=(3, 6, 5))) == "full"  # the reserve is not for begin
+    assert sum(1 for b in up.pool if not b.busy and b.warm) == 2
+    tex = up.upload_now((0, 2), block(3, shape=(6, 6, 5)))
+    assert tex is not None  # two parts: the reserve
+    up.close()
+
+
+def test_a_cold_pool_does_not_block_begin(gl, parts):
+    up = reserved(gl, limit=3, reserve=2, free=0)
+    assert up.begin((0, 0), block(1, shape=(6, 6, 5))) == "started"
+    up.close()
+
+
+def test_upload_now_still_needs_warm_buffers_with_a_reserve(gl, parts):
+    up = reserved(gl, limit=3, reserve=2, free=1)
+    assert up.upload_now((0, 0), block(1, shape=(6, 6, 5))) is None  # two needed, one warm
+    assert up.pool and gl.pbo_creates == 1 and gl.uploads == []
+    up.close()
+
+
+def test_warm_brings_the_pool_to_the_limit_plus_the_reserve(gl, parts):
+    up = upload.Uploader(gl, workers=2, pool_limit=3)
+    up.set_pool_limit(3, 2)
+    made = 0
+    while up.warm(90):
+        made += 1
+        up._cold_left = upload.COLD_MAPS_PER_TICK
+        assert made < 20
+    assert made == 5 and len(up.pool) == 5 and all(b.warm for b in up.pool)
+    up.close()
+
+
+def test_set_pool_limit_with_a_reserve_keeps_the_reserve_and_frees_the_rest(gl, parts):
+    up = reserved(gl, limit=3, reserve=2, free=5)
+    up.set_pool_limit(2, 1)
+    assert up.sync_reserve == 1 and len(up.pool) == 3
+    up.set_pool_limit(2)
+    assert up.sync_reserve == 0 and len(up.pool) == 2
+    up.close()
+
+
+def test_without_a_reserve_begin_takes_every_free_buffer(gl, parts):
+    up = reserved(gl, limit=5, reserve=0, free=5)
+    assert up.begin((0, 0), block(1, shape=(10, 6, 5))) == "started"  # 4 of 5
+    assert up.begin((0, 1), block(2, shape=(2, 6, 5))) == "started"  # the fifth
+    up.close()
+
+
+def test_the_window_holds_back_a_frame_of_buffers_when_the_budget_is_big(prefetch, monkeypatch, gl):
+    pf = window(prefetch, monkeypatch, gl, cap=48 * GIB)
+    block_bytes = pf._frame_bytes // 2
+    parts_per = pf._parts_per_block()
+    assert pf._uploader.sync_reserve == 2 * parts_per
+    assert pf._gpu_frames == int((48 * GIB - 5 * block_bytes) // pf._frame_bytes)  # pool + reserve
+    assert pf._pool_n == 3
+
+
+def test_a_budget_that_cannot_hold_the_reserve_and_two_frames_has_no_reserve(
+    prefetch, monkeypatch, gl
+):
+    pf = window(prefetch, monkeypatch, gl, cap=2 * GIB)  # forced budget: no pool, no reserve
+    assert pf._uploader.sync_reserve == 0
+    # five blocks: a one-buffer pool and two frames fit, the reserve as well would leave one frame
+    block_bytes = 906 * 2**20 // 2
+    pf = window(prefetch, monkeypatch, gl, cap=5 * block_bytes + 1)
+    assert pf._pool_n == 1 and pf._gpu_frames == 2 and pf._uploader.sync_reserve == 0
+
+
+def test_the_prefetcher_warms_the_reserve_too(prefetch, gl, monkeypatch):
+    monkeypatch.setattr(upload, "COLD_MAP_MIN_BYTES", 10**12)
+    pf = replanned(prefetch, gl, monkeypatch, {0: BIG, 1: HALF})
+    pf._uploader.set_pool_limit(pf._uploader.pool_limit, 2)
+    for _ in range(60):
+        pf._warm_pool()
+    up = pf._uploader
+    assert len(up.pool) == up.pool_limit + 2 and all(b.warm for b in up.pool)

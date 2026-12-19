@@ -8,7 +8,7 @@ that measures the GPU):
   [NGFF_PLAYBACK_FRAMES=20] [NGFF_PLAYBACK_FPS=5] [NGFF_PLAYBACK_PASSES=2] \\
   [NGFF_PLAYBACK_OUT=<file.json>] [NGFF_PLAYBACK_WAIT=0] [NGFF_PLAYBACK_SWITCH=1] \\
   [NGFF_PLAYBACK_EVICT=1] [NGFF_PLAYBACK_PLAYER=player|slider] [NGFF_PLAYBACK_JUMP=1] \\
-  [NGFF_PLAYBACK_CHANNEL_STEPS=1,2] [NGFF_PLAYBACK_PROFILE=1] \\
+  [NGFF_PLAYBACK_CHANNEL_STEPS=1,2] [NGFF_PLAYBACK_PROFILE=1] [NGFF_TIMELINE=<timeline.json>] \\
   tests/chimerax/run_gui.sh --exit --script tests/chimerax/playback.py
 Environment:
   NGFF_PLAYBACK_STORE   a store folder (or s3:// URL); opened with `open "<store>" format ngff`, as
@@ -43,6 +43,8 @@ Environment:
                         Play button, frame-counted (below)
   NGFF_PLAYBACK_TIMEOUT seconds without a drawn frame before the run is declared stuck (default 180)
   NGFF_PLAYBACK_PROFILE 1: attribute main-thread stalls (below); adds a little overhead of its own
+  NGFF_TIMELINE         JSON file for the timeline hooks of timeline.py (100 ms sampler, blocks handed to
+                        the cache, evictions with their kind); installed after the open (optional)
 
 Player: ChimeraX's own, as Brandon uses it, with nothing of mine in its way. By default
 chimerax.map_series.play.Play_Series is built the way the volume series slider builds it (the
@@ -1000,6 +1002,8 @@ def main():
     summary.update(
         open_command_s=t_open, open_to_first_image_s=t_first, n_times=n_times, channels=len(series)
     )
+    if timeline is not None:
+        timeline.install()
     calibrate()
     default_step = tuple(shown_volume(0).region[2])
     line("default_level", f"{requested_level[0]} (step {default_step[0]})")
@@ -1273,6 +1277,12 @@ def summarize(t_play, t_end):
 
 keep = []
 watcher = None
+timeline = None  # tests/chimerax/timeline.py, when NGFF_TIMELINE=<out.json> is set
+if os.environ.get("NGFF_TIMELINE", "").strip():
+    sys.path.insert(0, HERE)
+    import timeline as timeline_module
+
+    timeline = timeline_module.load(globals())
 try:
     main()
 except SystemExit as e:
@@ -1282,6 +1292,11 @@ except BaseException as e:
     report(f"PLAYBACK error {type(e).__name__}: {e}")
     report(traceback.format_exc())
     exit_code = 1
+if timeline is not None:
+    try:
+        timeline.finish()
+    except BaseException as e:
+        report(f"TIMELINE error {e!r}")
 summary["exit_code"] = exit_code
 line("result", "OK" if exit_code == 0 else "FAIL")
 summary["lines"] = lines

@@ -16,6 +16,7 @@ import inspect
 import os
 import queue
 import sys
+import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from chimerax.map_data.datacache import Data_Cache
 
-from . import schedule, upload
+from . import decodepool, schedule, upload
+from . import trace as _trace
+from .decodepool import PoolUnavailable
 
 # Channel-frames being read at once. The decode threads are shared, so more reads in flight do not
 # read bytes faster, but a block is only handed over when all its chunks are in: with few in flight
@@ -42,7 +45,22 @@ BIG_BLOCK_BYTES = 256 * 2**20  # blocks this big are mostly I/O and decoding, no
 # 1.4 time points/s, 4 read 1.96, 8 read 1.87. Four is two time points of two channels at a time.
 # CHIMERAX_NGFF_IN_FLIGHT_BIG overrides it.
 IN_FLIGHT_BIG = 4
+# The small blocks of each channel's own region (what `_state` needs beside the shown ones) are read
+# in slots of their own, so the big reads do not hold them back: this many at once while the shown
+# blocks are big. Shown blocks under BIG_BLOCK_BYTES (level 1 and up) cost about what an own block
+# does (both are I/O latency): their own blocks get as many slots as the shown ones, or the own reads
+# set the pace (level 1 cold first pass: 6.8 frames/s with 2 slots, 13.3 without own slots).
+OWN_IN_FLIGHT = 2
 POOL_THREADS = 20  # prefetch worker threads (at least IN_FLIGHT_MAX and IN_FLIGHT_BIG + 4)
+# Reads of a local store decode in child processes (decodepool.py, decision D03) when there are at
+# least DECODE_PROCS_MIN of them: the main thread then only copies each block, so many more can be
+# in flight (min(procs, DECODE_IN_FLIGHT_*)) and the IN_FLIGHT_QUIET cap does not apply.
+# CHIMERAX_NGFF_DECODE_PROCS sets the number; the pool is opt-in (unset: decode in this process,
+# decision D09): it slowed replay after eviction and level-1 first passes in this run's measurements.
+DECODE_PROCS_MIN = 4
+DECODE_PROCS_MAX = 32
+DECODE_IN_FLIGHT_BIG = 16
+DECODE_IN_FLIGHT_SMALL = 16
 IDLE_FRAMES = 24  # time points kept ready around the shown one until it starts moving
 RESERVE_BYTES = 48 * 2**30  # the cache never takes memory below this much staying available
 GPU_UNKNOWN_BYTES = 8 * 2**30  # texture budget where the free video memory cannot be read
@@ -77,6 +95,14 @@ IN_FLIGHT_QUIET = 2
 # eight reads still going: 100 to 125 ms ticks at the level the series opens at). The player has
 # stopped when it has not run for PLAYER_ACTIVE_S.
 PLAYER_ACTIVE_S = 0.5
+# While the slider is dragged (the slider moved this series less than PLAYER_ACTIVE_S ago) textures
+# are built ahead over the first SCRUB_FRAMES time points of the video memory window, in the order
+# of the drag, not the play span: a drag reaches far more time points a second than a player.
+SCRUB_FRAMES = 24
+# Freeing textures (close_image: 10 to 20 ms of the main thread each, 68 of them was a 1.34 s tick
+# at the first jump after a pass) takes at most this much of one tick, and one image on a tick where
+# the shown time point changed or the slider is being dragged; the rest on the ticks after.
+TRIM_BUDGET_S = 0.008
 # Reads (and the textures built from them) start once the first image is on screen: the open and its
 # first draw are on the main thread's clock, and 24 time points of reads started in the first tick
 # took 86 to 135 ms of the 0.40 s from the open command to the first image (the reads and the first
@@ -134,6 +160,23 @@ def default_cache_bytes(avail):
     if not avail:
         return DEFAULT_CACHE_CAP_BYTES
     return min(int(DEFAULT_FRACTION * avail), DEFAULT_CACHE_CAP_BYTES)
+
+
+def decode_procs():
+    """Decode child processes: CHIMERAX_NGFF_DECODE_PROCS (an int >= 0), else 0 (opt-in). The
+    pool is used from DECODE_PROCS_MIN on."""
+    value = os.environ.get("CHIMERAX_NGFF_DECODE_PROCS", "").strip()
+    if value:
+        try:
+            return max(0, int(value))
+        except ValueError:
+            pass
+    return 0
+
+
+def decode_in_flight(procs, big):
+    """Blocks read at once through a decode pool of `procs` children."""
+    return max(1, min(procs, DECODE_IN_FLIGHT_BIG if big else DECODE_IN_FLIGHT_SMALL))
 
 
 def in_flight_big():
@@ -235,10 +278,16 @@ class FrameCache(Data_Cache):
     is called when an array is handed out again, so its statistics can be dropped.
     """
 
+    # trace counters (class-level defaults: a cache made without __init__ still counts)
+    evict_by = None  # {"L0:reduce_use": n}: blocks evicted by level and cause
+    evict_n = 0
+    _evict_cause = "other"  # why `remove_data` is being called: set by reduce_use / take_buffer
+
     def __init__(self, size, score, on_recycle=None):
         Data_Cache.__init__(self, size)
         self.score = score
         self.on_recycle = on_recycle
+        self.evict_by = {}
         self.spare = []  # arrays ready to be read into, oldest first
         self.spare_bytes = 0
         self.reused = 0  # arrays handed out again (for tests and timing)
@@ -256,14 +305,39 @@ class FrameCache(Data_Cache):
                 self.spare_bytes -= spare.pop(0).nbytes
         if self.used <= self.size:
             return
-        for d in sorted(self.data.values(), key=self._urgency, reverse=True):
-            if sys.getrefcount(d.value) == 2:  # nothing else holds the array
-                value = d.value
-                self.remove_data(d)
-                self.give_back(value)
-                value = None
-                if self.used <= self.size:
-                    break
+        self._evict_cause = "reduce_use"
+        try:
+            for d in sorted(self.data.values(), key=self._urgency, reverse=True):
+                if sys.getrefcount(d.value) == 2:  # nothing else holds the array
+                    value = d.value
+                    self.remove_data(d)
+                    self.give_back(value)
+                    value = None
+                    if self.used <= self.size:
+                        break
+        finally:
+            self._evict_cause = "other"
+
+    def remove_data(self, d):
+        """Data_Cache.remove_data, counting the block by level and cause (`evict_by`)."""
+        try:
+            label = f"L{d.key[0].level}"
+        except Exception:
+            label = "L?"
+        tr = _trace.active
+        if tr is not None:
+            try:
+                g = d.key[0]
+                tr.event("evict", c=g.c, t=g.t, level=g.level, cause=self._evict_cause,
+                         bytes=int(d.size), urgency=round(float(self._urgency(d)), 3))
+            except Exception:
+                pass  # a key that is not a grid: counted below, not logged
+        Data_Cache.remove_data(self, d)
+        if self.evict_by is None:
+            self.evict_by = {}
+        name = f"{label}:{self._evict_cause}"
+        self.evict_by[name] = self.evict_by.get(name, 0) + 1
+        self.evict_n += 1
 
     def _reusable(self, a):
         return (isinstance(a, np.ndarray) and a.base is None and a.flags.c_contiguous
@@ -305,7 +379,11 @@ class FrameCache(Data_Cache):
         if best is None:
             return None
         a = best.value
-        self.remove_data(best)
+        self._evict_cause = "take_buffer"
+        try:
+            self.remove_data(best)
+        finally:
+            self._evict_cause = "other"
         return self._handed(a)
 
     def _handed(self, a):
@@ -315,8 +393,48 @@ class FrameCache(Data_Cache):
         return a
 
 
+_EXTRA_OK = {}  # grid class -> read_ahead takes extra=
+
+
+def _takes_extra(grid):
+    """True when `grid.read_ahead` takes extra= (a dict that gets the read's report)."""
+    kind = type(grid)
+    ok = _EXTRA_OK.get(kind)
+    if ok is None:
+        try:
+            ok = "extra" in inspect.signature(grid.read_ahead).parameters
+        except (TypeError, ValueError):
+            ok = False
+        _EXTRA_OK[kind] = ok
+    return ok
+
+
 def _region_tuple(region):
     return tuple(tuple(r) for r in region)
+
+
+def _plain(step):
+    """A step (a tuple of ints, numpy ones too) as a JSON-serialisable list; anything else as is."""
+    try:
+        return [int(x) for x in step]
+    except TypeError:
+        return step
+
+
+def _age(now, then):
+    """Seconds since `then` (a monotonic time), None for "never"."""
+    return None if then == float("-inf") else round(now - then, 3)
+
+
+def _ranges(items):
+    """Sorted integers as [[first, last], ...] runs."""
+    out = []
+    for i in items:
+        if out and out[-1][1] == i - 1:
+            out[-1][1] = i
+        else:
+            out.append([i, i])
+    return out
 
 
 def _root(a):
@@ -326,22 +444,27 @@ def _root(a):
     return a
 
 
-def make_stats(m, bins=10000, approx=False):
-    """MatrixValueStatistics of an integer array from stats.value_counts; approx: the cheap
-    estimate for the main thread (a small sample, its extremes), see stats.py."""
+def make_stats_from(minimum, maximum, counts, bins=10000):
+    """MatrixValueStatistics from a value_counts triple (also what a decode child returns)."""
     from chimerax.map_data import MatrixValueStatistics
 
-    from . import stats
     ms = MatrixValueStatistics.__new__(MatrixValueStatistics)
-    if approx:
-        ms.minimum, ms.maximum, ms.counts = stats.value_counts(
-            m, bins, limit=stats.APPROX_VOXELS, exact_extent=False)
-    else:
-        ms.minimum, ms.maximum, ms.counts = stats.value_counts(m, bins)
+    ms.minimum, ms.maximum, ms.counts = minimum, maximum, counts
     ms.bins = bins
     ms.ccounts = None
     ms.cmass = None
     return ms
+
+
+def make_stats(m, bins=10000, approx=False):
+    """MatrixValueStatistics of an integer array from stats.value_counts; approx: the cheap
+    estimate for the main thread (a small sample, its extremes), see stats.py."""
+    from . import stats
+    if approx:
+        triple = stats.value_counts(m, bins, limit=stats.APPROX_VOXELS, exact_extent=False)
+    else:
+        triple = stats.value_counts(m, bins)
+    return make_stats_from(*triple, bins=bins)
 
 
 class Prefetcher:
@@ -352,14 +475,26 @@ class Prefetcher:
     _pool_n = 0  # blocks' worth of pixel-unpack buffers the video memory budget allows (0: stock)
     _upload_ok = True  # False once the upload ahead is off for good (not available, GL error)
     _upload_misses = 0  # finished textures in a row that the volume did not take
+    sync_uploads = 0  # textures built at a miss through the buffers (upload_now), for tests
     _loop = None  # (first, last) time points of the loop a player goes round, or None
+    _plan_kind = "wanted"  # "resident" while a loop longer than the cache keeps a fixed set
+    _rank_src = None  # the _wanted list `_rank` was made from
+    _rank = {}  # time point -> its index in that list
+    _ahead_src = None  # the _wanted list `_ahead` was made from
+    _ahead = ()  # that list in the order the player reaches it
     _capacity = None  # time points the cache holds at the last replan (None: not planned yet)
     _in_flight = IN_FLIGHT  # blocks read at once (set again per block size)
+    _big_blocks = True  # the shown blocks are BIG_BLOCK_BYTES or more (set per replan)
+    _decode = None  # decodepool.DecodePool reading local stores in child processes, or None
+    _decode_flight = DECODE_IN_FLIGHT_BIG  # blocks read at once through it (set per block size)
+    _decode_noted = False  # the log line for a pool that stopped has been written
     _geometry = None  # (shape z, y, x, bytes per value) of the biggest shown channel's block
     _geometries = None  # channel -> the same, of every shown channel
     _biggest = None  # bytes of the biggest shown channel's block
     _stock_channels = frozenset()  # channels whose blocks cannot get buffers: stock upload, no wait
     _player_at = float("-inf")  # when a player of this series last ran (player.note_step)
+    _scrub_at = float("-inf")  # when the slider last moved this series (player.note_scrub)
+    _trim_left = False  # _trim_images stopped at its budget: more textures to free next tick
     _play_pending = False  # a player has started: the next tick goes to play mode
     _reads_held = False  # no reads yet: waiting for the first image (set in __init__)
     _born = 0.0
@@ -370,6 +505,21 @@ class Prefetcher:
     _draw_ahead = True
     _camera = None  # the camera position at the last tick
     _idle_since = float("-inf")  # when the time point, region or camera last changed
+    # Counters and last-seen values for `snapshot()` / the trace (class-level defaults so a
+    # Prefetcher made without __init__ still works; the dicts are made on first use).
+    _limit_by = "cap"  # what bounded the cache size at the last replan: cap / reserve / frame
+    _cap_src = "default"  # where `cap` came from at the last replan: env / fraction / default
+    _avail = None  # available_bytes() as the last replan read it
+    _idle_capped = False  # the last replan limited the plan to IDLE_FRAMES (not moving, no fit)
+    _gpu_free = None  # free video memory as _size_gpu_window last read it
+    _why = None  # why `ready` last said no: "blocks" or "texture"
+    _scrub_target = None  # the time point the slider last asked head_for to read
+    _heavy_stamp = None  # what the last `snapshot(heavy=True)` pass depended on
+    _heavy_last = None  # its result
+    block_stats = None  # {level: [blocks, read s, histogram s, encoded bytes, decoded bytes]}
+    _seen = None  # {(c, t, level, kind)} of every block read so far
+    rereads_by = None  # {level: blocks read again}
+    _reports = None  # key -> the read's report (chunks, missing, bytes), made while tracing
 
     def __init__(self, session, series, budget, on_view=None):
         self.session = session
@@ -396,8 +546,12 @@ class Prefetcher:
         self._stats_pending = {}  # id(block) -> (block, Future of its MatrixValueStatistics)
         self._stats_pool = None  # one thread counting blocks ChimeraX read itself (made on need)
         self._in_flight_big = in_flight_big()
-        self._pool = ThreadPoolExecutor(max(POOL_THREADS, self._in_flight_big + 4,
-                                            in_flight_small(1)),
+        self._decode = self._make_decode()
+        flight = max(self._in_flight_big, in_flight_small(1))
+        if self._decode is not None:
+            flight = max(flight, decode_in_flight(self._decode.n, True),
+                         decode_in_flight(self._decode.n, False))
+        self._pool = ThreadPoolExecutor(max(POOL_THREADS, flight + 4),
                                         thread_name_prefix="chimerax-ngff-ahead")
         self._in_flight = IN_FLIGHT
         self._outs = {}  # key -> array being read into (a recycled one), while in flight
@@ -421,6 +575,7 @@ class Prefetcher:
         self.closed = False
         self.timings = []  # (time point, read seconds, histogram seconds) per block read
         self.reads = 0  # blocks handed to the cache (for tests and timing)
+        self.block_stats, self._seen, self.rereads_by = {}, set(), {}
         for s in self.series:
             for v in s.maps:
                 v.data.data_cache = self.cache
@@ -435,6 +590,63 @@ class Prefetcher:
 
     # -- life cycle ---------------------------------------------------------
 
+    def _make_decode(self):
+        """A DecodePool (started) when the images are local OME-Zarr and decode_procs() allows,
+        else None (reads then happen in this process; why is logged once)."""
+        n = decode_procs()
+        if n < DECODE_PROCS_MIN:
+            return None
+        from . import cache, storage
+        from .grid import NGFFGrid
+
+        try:
+            images = set()
+            for s in self.series:
+                for v in s.maps:
+                    for g in v.data.available_subsamplings.values():
+                        if not isinstance(g, NGFFGrid):
+                            return self._decode_off("the image is not an OME-Zarr store")
+                        images.add(id(g.image))
+                        image = g.image
+        except Exception as e:
+            return self._decode_off(f"the grids cannot be checked ({e!r})")
+        if len(images) != 1:
+            return self._decode_off("the series are not of one image")
+        if storage.is_url(image.root):
+            return self._decode_off("the store is remote")
+        python = cache._fill_python()
+        if python is None:
+            return self._decode_off("no Python interpreter was found")
+        pool = decodepool.DecodePool(n, python)
+        pool.start(image.root, getattr(image, "series", None))
+        return pool
+
+    def _decode_off(self, reason):
+        self._decode_noted = True
+        self.session.logger.info(f"NGFF: decoding in this process: {reason}")
+        return None
+
+    def _decode_status(self):
+        d = self._decode
+        if d is None:
+            return "off"
+        return f"{d.n} procs" + (" serving" if d.ready else " closed" if d.closed else " starting")
+
+    def _decode_on(self):
+        """True while the decode children serve (started, and not closed)."""
+        d = self._decode
+        return d is not None and d.ready
+
+    def _note_decode(self):
+        """Log once that a pool that was made has stopped (the reads are in this process now)."""
+        d = self._decode
+        if d is None or self._decode_noted or not d.closed:
+            return
+        self._decode_noted = True
+        reason = ("decode processes failed" if d.failures >= decodepool.MAX_FAILURES
+                  else "the decode processes did not start (no opym for the interpreter?)")
+        self.session.logger.info(f"NGFF: decoding in this process: {reason}")
+
     def status(self):
         """One line for logs and tests: what is cached, in flight and wanted."""
         return (f"t={self._cur} dir={self._dir} wanted={len(self._wanted)} "
@@ -443,8 +655,188 @@ class Prefetcher:
                 f"{len(self.cache.spare)} spare, {self.cache.reused} reused) "
                 f"handed over={self.reads} textures built ahead={self.built} gpu window="
                 f"{self._gpu_frames} frame={self._frame_bytes / 2**20:.0f} MB "
-                f"closed={self.closed} upload="
+                f"closed={self.closed} decode={self._decode_status()} upload="
                 f"{self._uploader.status() if self._uploader is not None else 'off'}")
+
+    def snapshot(self, heavy=False, now=None):
+        """What this prefetcher is doing now, as a JSON-serialisable dict (`ngff status`, the
+        trace's samples; W0b section 2a). It reads attributes and counters only: no GL call, no
+        `status()` string, no scan of the series. `heavy=True` adds the fields that take one pass
+        over the time points and the cache (ready / have_shown / textured ranges, cached_by)."""
+        now = time.monotonic() if now is None else now
+        cache = self.cache
+        d = self._decode
+        up = self._uploader
+        out = {
+            "t": self._cur,
+            "dir": self._dir,
+            "shown": [[c, r[0], _plain(r[1])] for c, r in self._requests.items()],
+            "mode": "play" if self._playing_now(now) else "idle",
+            "player_active": self._player_active(now),
+            "player_age_s": _age(now, self._player_at),
+            "idle_s": _age(now, self._idle_since),
+            "wanted_n": len(self._wanted),
+            "todo_n": len(self._todo),
+            "inflight_n": len(self._inflight),
+            "inflight_by": self._inflight_by(),
+            "inflight_limit": self._limit_now(),
+            "inflight_nominal": self._in_flight,
+            "hint": self._hint,
+            "loop": None if self._loop is None else [int(self._loop[0]), int(self._loop[1])],
+            "capacity": self._capacity,
+            "capacity_mode": "idle_neighbourhood" if self._idle_capped else "full",
+            "plan_kind": self._plan_kind,
+            "resident": self._resident_range(),
+            "cache_used": int(cache.used),
+            "cache_size": int(cache.size),
+            "cap": int(self.cap),
+            "limit_by": self._limit_by,
+            "cap_src": "env" if getattr(self, "_explicit_budget", False) else self._cap_src,
+            "avail_at_plan": self._avail,
+            "spare_n": len(cache.spare),
+            "spare_bytes": int(cache.spare_bytes),
+            "reused": cache.reused,
+            "handed": self.reads,
+            "read_by": {f"L{k}": [row[0], round(row[1], 4), round(row[2], 4), row[3], row[4]]
+                        for k, row in sorted((self.block_stats or {}).items())},
+            "rereads_by": {f"L{k}": n for k, n in sorted((self.rereads_by or {}).items())},
+            "evict_by": dict(cache.evict_by or {}),
+            "evict_n": cache.evict_n,
+            "empty_n": len(self._empty),
+            "failed": self._failed,
+            "scrubbing": self._scrubbing(now),
+            "scrub_target": self._scrub_pending(now),
+            "sync_uploads": self.sync_uploads,
+            "decode": {"on": self._decode_on(), "procs": 0 if d is None else d.n,
+                       "failures": 0 if d is None else d.failures},
+            "gpu": {
+                "frames": self._gpu_frames, "frame_bytes": self._frame_bytes,
+                "cap": self._gpu_cap, "ahead_ok": self._ahead_ok, "draw_ahead": self._draw_ahead,
+                "upload_ok": self._upload_ok, "no_room": self._no_room, "built": self.built,
+                "pool_n": self._pool_n, "free_bytes": self._gpu_free,
+            },
+            "up": None if up is None else {
+                "entries": len(up.entries), "started": up.started, "finished": up.finished,
+                "pool": len(up.pool), "pool_bytes": up.pool_bytes(),
+                "disabled": up.disabled, "tick_max_ms": round(1000 * up.tick_max_s, 3),
+            },
+        }
+        if heavy:
+            out.update(self._scan())
+        return out
+
+    def _inflight_by(self):
+        by = {}
+        for key in list(self._inflight):
+            name = f"L{key[0].level}c{key[0].c}"
+            by[name] = by.get(name, 0) + 1
+        return by
+
+    def _limit_now(self):
+        try:
+            return self._in_flight_limit()
+        except Exception:
+            return None
+
+    def _resident_range(self):
+        """[first, last] of the time points a resident plan keeps (T11), else None."""
+        if self._plan_kind != "resident" or not self._capacity:
+            return None
+        first, last = self._loop if self._loop is not None else (0, self.nt - 1)
+        resident = self._capacity - max(0, min(schedule.STREAM_FRAMES, self._capacity // 4)) - 1
+        if resident <= 0:
+            return None
+        return [first, first + resident - 1] if self._dir >= 0 else [last - resident + 1, last]
+
+    def _scrub_pending(self, now):
+        """The time point the slider is heading for while it is dragged and the block is not in
+        memory yet, else None (the slider's own pending target is player.py's)."""
+        t = self._scrub_target
+        if t is None or not self._scrubbing(now):
+            return None
+        try:
+            return t if self._state(t) == "wait" else None
+        except Exception:
+            return None
+
+    def _scan(self):
+        """The H fields: one pass over the time points (and one over the cache), repeated from
+        the last pass when nothing it depends on has changed (`heavy_reused`)."""
+        stamp = (len(self.cache.data), self.reads, self.cache.evict_n, self.built, self._cur,
+                 getattr(self, "_signature", None),
+                 self._uploader.finished if self._uploader is not None else 0)
+        if stamp == self._heavy_stamp and self._heavy_last is not None:
+            return dict(self._heavy_last, heavy_reused=True)
+        # One pass: each (channel, time point) has its two keys made once, for `_state`'s answer,
+        # the have/textured lists and the own blocks (`_is_own`), which took seven `_key` calls.
+        ready, have, textured, states = [], [], [], {}
+        data, empty = self.cache.data, self._empty
+        own_keys = set()
+        for t in range(self.nt):
+            wait = gone = False
+            keys, tex, any_shown = True, True, False
+            for c, (_, _, region) in self._requests.items():
+                v = self.series[c].maps[t]
+                if v is None:
+                    continue
+                any_shown = True
+                shown = self._key(c, t, region)
+                mine = self._key(c, t, self._own_region[c])
+                keys = keys and shown in data
+                tex = tex and texture_for(v, region)
+                if mine != shown:
+                    own_keys.add(mine)
+                for key in (shown,) if mine == shown else (shown, mine):
+                    if key in data:
+                        continue
+                    if key in empty:
+                        gone = True
+                    else:
+                        wait = True
+            states[t] = "wait" if wait else "empty" if gone else "ready"
+            if states[t] == "ready":
+                ready.append(t)
+            if any_shown and keys:
+                have.append(t)
+            if any_shown and tex:
+                textured.append(t)
+        cached_by, own = {}, 0
+        for e in data.values():
+            try:
+                g = e.key[0]
+                row = cached_by.setdefault(f"L{g.level}c{g.c}", [0, 0])
+                row[0] += 1
+                row[1] += int(e.size)
+                own += e.key in own_keys
+            except Exception:
+                continue
+        out = {
+            "ready_ts": _ranges(ready), "ready_n": len(ready),
+            "ready_run_ahead": self._run_ahead(states),
+            "have_shown_ts": _ranges(have), "have_shown_n": len(have),
+            "textured_ts": _ranges(textured), "textured_n": len(textured),
+            "textured_bytes": int(self._textured_bytes()),
+            "cached_by": cached_by, "cached_own_n": own,
+        }
+        self._heavy_stamp, self._heavy_last = stamp, out
+        return dict(out, heavy_reused=False)
+
+    def _run_ahead(self, states):
+        """Time points in a row from the shown one, in the direction of travel (round the loop it
+        goes), that are ready (the gate's meaning)."""
+        n, t, run = self.nt, self._cur, 0
+        loop = self._loop if schedule.in_loop(self._cur, self._loop) else None
+        first, last = loop if loop is not None else (0, n - 1)
+        for _ in range(last - first):
+            t += self._dir
+            if t > last or t < first:
+                if loop is None:
+                    break
+                t = first if t > last else last
+            if states.get(t) != "ready":
+                break
+            run += 1
+        return run
 
     def close(self):
         if self.closed:
@@ -465,6 +857,11 @@ class Prefetcher:
         for fut in self._inflight.values():
             fut.cancel()
         self._pool.shutdown(wait=False)
+        if self._decode is not None:
+            try:
+                self._decode.close()
+            except Exception:
+                pass
         if self._stats_pool is not None:
             self._stats_pool.shutdown(wait=False)
         self._stats_pending.clear()
@@ -493,7 +890,14 @@ class Prefetcher:
         if self.closed:
             return
         try:
-            self.tick()
+            tr = _trace.active
+            if tr is None:
+                self.tick()
+            else:  # the trace times the tick and takes a sample when one is due (never raises)
+                t0 = time.perf_counter()
+                self.tick()
+                tr.tick_done(time.perf_counter() - t0)
+                tr.maybe_sample(time.monotonic())
         except Exception as e:  # never let prefetch break drawing
             if not self._failed:
                 self._failed = True
@@ -521,9 +925,9 @@ class Prefetcher:
         if self._hold_reads():
             self._want_stats()
             return
-        if self._todo and len(self._inflight) < self._in_flight_limit():
+        if self._todo:
             self._submit()
-        elif self._todo and self._hint is not None:
+        if self._todo and self._hint is not None:
             self._submit_hint()  # the player waits for it: not behind the reads already running
         self._want_stats()
         if self._ahead_ok:
@@ -544,7 +948,7 @@ class Prefetcher:
         """Freeze the garbage collector's objects while a series plays, thaw them when it has
         stopped for GC_THAW_S (see GC_THAW_S)."""
         global _gc_owner
-        if self._playing_now(now):
+        if self._playing_now(now) or now - self._scrub_at < PLAYER_ACTIVE_S:
             if _gc_owner is None:
                 gc.freeze()
                 _gc_owner = self
@@ -566,6 +970,8 @@ class Prefetcher:
 
     def _replan(self, sig):
         t, parts = sig
+        tr = _trace.active
+        was_t, was_plan = getattr(self, "_cur", None), self._plan_kind
         self._dir = self.direction.update(t, self._loop)
         self._cur = t
         total = 0
@@ -602,13 +1008,26 @@ class Prefetcher:
         block = self._frame_bytes // max(1, len(self._requests))
         big = block >= BIG_BLOCK_BYTES
         self._in_flight = self._in_flight_big if big else in_flight_small(block)
+        self._big_blocks = big
+        if self._decode is not None:
+            self._decode_flight = decode_in_flight(self._decode.n, big)
         avail = available_bytes()
+        self._avail = avail
         held = self.cache.used + self.cache.spare_bytes
         if avail is not None and not self._explicit_budget:
             self.cap = default_cache_bytes(avail + held)
+        self._cap_src = "env" if self._explicit_budget else (
+            "fraction" if avail is not None and DEFAULT_FRACTION * (avail + held)
+            < DEFAULT_CACHE_CAP_BYTES else "default")
         limit = self.cap
+        self._limit_by = "cap"
         if avail is not None:
-            limit = min(limit, held + max(0, avail - RESERVE_BYTES))
+            room = held + max(0, avail - RESERVE_BYTES)
+            if room < limit:
+                self._limit_by = "reserve"
+            limit = min(limit, room)
+        if limit < self._frame_bytes:
+            self._limit_by = "frame"
         self.cache.resize(max(limit, self._frame_bytes))
         # What a time point takes in the cache: the shown blocks and the blocks of the volumes' own
         # regions (read before the player copies the shown region onto them). Without the latter a
@@ -616,17 +1035,36 @@ class Prefetcher:
         # evicts another: 971 reads for 12 time points.
         per_t = self._frame_bytes + self._own_bytes(t)
         capacity = max(1, self.cache.size // per_t)
+        self._idle_capped = False
         if not self._is_playing(time.monotonic()) and capacity < self.nt:
             # Not playing or scrubbing, and the series does not fit: a neighbourhood is
             # enough. The whole budget is for when the time point starts moving, so looking at
             # one frame does not read what cannot all be kept anyway. A series that fits (the
             # whole of a half-resolution one) is read in full, so it loops from memory.
             capacity = min(capacity, IDLE_FRAMES)
+            self._idle_capped = True
         if self._hint == t:
             self._hint = None  # the player is there
         self._capacity = capacity
-        self._wanted = with_hint(schedule.wanted(t, self._dir, self.nt, capacity, self._loop),
-                                 self._hint, capacity)
+        plan = None
+        if self._player_active(time.monotonic()):
+            plan = schedule.resident_plan(t, self._dir, self.nt, capacity, self._loop)
+        self._plan_kind = "wanted" if plan is None else "resident"
+        if tr is not None and was_plan != self._plan_kind:
+            tr.event("plan_switch", t=t, was=was_plan, now=self._plan_kind, capacity=capacity)
+        if plan is None:
+            # idle read-ahead of a series that fits goes forward from the shown time point first
+            forward = not self._is_playing(time.monotonic()) and capacity >= self.nt
+            plan = schedule.wanted(t, self._dir, self.nt, capacity, self._loop,
+                                   forward_first=forward)
+        self._wanted = with_hint(plan, self._hint, capacity)
+        if tr is not None:
+            reason = ("t" if t != was_t else "region" if before != {
+                c: r[2] for c, r in self._requests.items()} else "hint" if self._hint is not None
+                else "loop")
+            tr.event("replan", t=t, dir=self._dir,
+                     shown=[[c, r[0], _plain(r[1])] for c, r in self._requests.items()],
+                     capacity=capacity, limit_by=self._limit_by, avail=avail, reason=reason)
 
     def _own_bytes(self, t):
         """Bytes of the blocks of time point t that are read for the volumes' own regions and
@@ -657,9 +1095,11 @@ class Prefetcher:
         try:
             self._ensure_uploader(view.render)
             if changed:
-                self._resize_gpu(now)
+                self._resize_gpu(now, changed)
             elif now - self._gpu_checked >= GPU_RECHECK_S:
                 self._resize_gpu(now)  # other programs may have taken video memory
+            elif self._trim_left:
+                self._trim_images()  # what the budget left of the last one
             self._guarded(self._advance_uploads)  # uploads in flight move on every tick
             if self._warm_due(changed):
                 self._guarded(self._warm_pool)
@@ -674,9 +1114,10 @@ class Prefetcher:
 
     def _drawing_ahead_due(self, now):
         """Draw (upload) time points ahead on this tick: once the camera has been still for IDLE_S,
-        while a series plays, and while the player's gate waits for a texture (whatever the camera
-        does: it is stepping)."""
+        while a series plays or the slider is dragged, and while the player's gate waits for a
+        texture (whatever the camera does: it is stepping)."""
         return self._draw_ahead and (now - self._idle_since >= IDLE_S or self._is_playing(now)
+                                     or self._scrubbing(now)
                                      or now - self._gate_waited < GATE_UPLOAD_S)
 
     def _warm_due(self, changed):
@@ -687,15 +1128,17 @@ class Prefetcher:
                 and not self._playing_now(time.monotonic())
                 and not changed and self._shown_built())
 
-    def _resize_gpu(self, now):
-        """Re-read the free video memory; free the textures outside a smaller window."""
+    def _resize_gpu(self, now, changed=False):
+        """Re-read the free video memory; free the textures outside a smaller window (changed: on
+        a tick where the shown time point or region changed, see _trim_images)."""
         self._gpu_checked = now
         self._size_gpu_window()
-        self._trim_images()
+        self._trim_images(changed)
 
     def _size_gpu_window(self):
         """How many time points' textures fit the video memory budget."""
         free = free_video_memory(self.session.main_view.render)
+        self._gpu_free = free
         if free is None:
             budget = GPU_UNKNOWN_BYTES  # cannot see how much is free: be modest
         else:
@@ -711,11 +1154,18 @@ class Prefetcher:
         frames = max(1, int((budget - pool * block) // self._frame_bytes))
         if pool and frames < 2:
             pool, frames = 0, max(1, int(budget // self._frame_bytes))
+        # Buffers held back for upload_now (a texture miss): one two-channel frame's worth, counted
+        # in the pool's bytes, when the budget still holds the pool, them and two frames.
+        reserve = 0
+        if pool:
+            left = int((budget - (pool + 2) * block) // self._frame_bytes)
+            if left >= 2:
+                reserve, frames = 2 * self._parts_per_block(), left
         self._pool_n = pool
         self._gpu_frames = frames
         if self._uploader is not None:
             limit = pool * self._parts_per_block()
-            self._uploader.set_pool_limit(limit)
+            self._uploader.set_pool_limit(limit, reserve)
             self._update_stock_channels(limit)
 
     def _biggest_block(self):
@@ -736,30 +1186,69 @@ class Prefetcher:
         pending = self._uploader.pending_bytes() if self._uploader is not None else 0
         return n * (self._frame_bytes // max(1, len(self._requests))) + pending
 
+    def _ahead_order(self):
+        """The plan in the order the player reaches its time points: the plan itself, but under a
+        resident plan (its first entries are the streamed time points, then the resident ones) by
+        steps ahead of the shown one, a time point the player waits for after it."""
+        if self._plan_kind != "resident":
+            return self._wanted
+        if self._ahead_src is not self._wanted:
+            self._ahead_src = self._wanted
+            hint = self._hint
+
+            def key(t):
+                if t == hint:
+                    return 0.5
+                return schedule.score(t, self._cur, self._dir, self.nt, self._loop or (0, self.nt - 1))
+
+            self._ahead = sorted(self._wanted, key=key)
+        return self._ahead
+
     def _gpu_wanted(self):
-        return self._wanted[:self._gpu_frames]
+        return self._ahead_order()[:self._gpu_frames]
+
+    def _scrubbing(self, now):
+        """True while the slider is being dragged: it moved this series less than PLAYER_ACTIVE_S
+        ago (player.note_scrub, through scrub_stepped)."""
+        return now - self._scrub_at < PLAYER_ACTIVE_S
 
     def _upload_window(self, now):
         """Time points whose textures may be started on this tick, most urgent first: the video
         memory window, but while a series plays (moved less than IDLE_S ago) the shown one and the
-        next AHEAD_FRAMES (inside the loop, when it goes round one)."""
+        next AHEAD_FRAMES (inside the loop, when it goes round one), and while the slider is
+        dragged (and no player runs) the first SCRUB_FRAMES of it, in the order of the drag."""
         order = self._gpu_wanted()
-        if self._playing_now(now):
+        if self._player_active(now):
+            order = order[:self._play_span()]
+        elif self._scrubbing(now):
+            order = order[:SCRUB_FRAMES]
+        elif self._playing_now(now):
             order = order[:self._play_span()]
         return order
 
-    def _trim_images(self):
-        """Free the textures of time points outside the video memory window."""
+    def _trim_images(self, changed=False):
+        """Free the textures of time points outside the video memory window, at most what fits
+        TRIM_BUDGET_S of this tick (at least one image), and on a tick where the signature changed
+        or the slider is dragged one image per channel: a step builds that many, so fewer would let
+        the textures outside the window add up against the video memory budget. What is left is
+        freed on the ticks after (`_trim_left`). The keep set and the cancel of the uploads are
+        those of the whole window."""
         keep = set(self._gpu_wanted())
         keep.add(self._cur)
         if self._uploader is not None:
             self._uploader.cancel(lambda item: item[1] in keep)
-        for s in self.series:
-            for t, v in enumerate(s.maps):
-                if t in keep or v is None or v.display or v._image is None:
-                    continue
-                v.close_image()
-                v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+        start = time.monotonic()
+        limit = max(1, len(self.series)) if changed or self._scrubbing(start) else None
+        closable = [v for s in self.series for t, v in enumerate(s.maps)
+                    if not (t in keep or v is None or v.display or v._image is None)]
+        done = 0
+        for v in closable:
+            v.close_image()
+            v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+            done += 1
+            if (done >= limit) if limit else (time.monotonic() - start >= TRIM_BUDGET_S):
+                break
+        self._trim_left = done < len(closable)
 
     def _drop_stale(self):
         """The shown region (its level or step) changed: free the textures of the other time points
@@ -843,6 +1332,30 @@ class Prefetcher:
         one."""
         return (self._upload_ok and self._uploader is not None and self._pool_n > 0
                 and self._gpu_frames >= 2)
+
+    def upload_now(self, volume, block, linear):
+        """A texture of `block` uploaded now through the pool's warm buffers, for a volume of this
+        series (the Volume, or its image, as render.py has it) whose texture ChimeraX is about to
+        build with no finished one on offer; None when the upload path is not active, the volume
+        is not of this series or the uploader cannot (no warm free buffers): the stock upload
+        then builds it."""
+        if getattr(self, "closed", False) or not self._upload_active():
+            return None
+        item = None
+        for c, s in enumerate(self.series):
+            for t, v in enumerate(s.maps):
+                if v is not None and (v is volume or v._image is volume):
+                    item = (c, t)
+                    break
+            if item is not None:
+                break
+        if item is None:
+            return None
+        texture = self._uploader.upload_now(item, block, linear)
+        if texture is not None:
+            self.sync_uploads += 1
+            _trace.COUNTS.sync_upload_n += 1
+        return texture
 
     def _upload_gave_up(self, reason):
         """The uploader has failed and cleaned up: textures are built the stock way from now on."""
@@ -982,15 +1495,18 @@ class Prefetcher:
     def _warm_targets(self):
         """(bytes, count) of the buffers to have mapped once: for every buffer size the shown
         channels' blocks go through, the buffers of pool_n blocks of it, the biggest first, as many
-        as the pool's limit leaves (channels at different steps need different sizes)."""
+        as the pool's limit and its sync reserve leave (channels at different steps need different
+        sizes)."""
         up = self._uploader
         wants = {}
         for g in (list(self._geometries.values()) if self._geometries else []):
             size = upload.part_bytes(*g)
             wants[size] = max(wants.get(size, 0), upload.part_count(*g) * max(1, self._pool_n))
+        room = up.pool_limit + up.sync_reserve  # the reserve is warmed too (of the biggest size)
         if not wants:
-            return [(self._part_bytes(), up.pool_limit)]
-        left, targets = up.pool_limit, []
+            return [(self._part_bytes(), room)]
+        wants[max(wants)] += up.sync_reserve
+        left, targets = room, []
         for size in sorted(wants, reverse=True):
             count = min(wants[size], left)
             left -= count
@@ -1017,6 +1533,17 @@ class Prefetcher:
         return True
 
     def _install(self, c, t, block, texture):
+        tr = _trace.active
+        if tr is None:
+            return self._install_texture(c, t, block, texture)
+        t0, built = time.perf_counter(), self.built
+        try:
+            return self._install_texture(c, t, block, texture)
+        finally:
+            tr.event("tex_install", c=c, t=t, ms=round(1000 * (time.perf_counter() - t0), 3),
+                     ok=self.built != built)
+
+    def _install_texture(self, c, t, block, texture):
         """Put a finished texture into volume c of time point t: build its Texture3dPlanes with the
         texture on offer (render.py's wrapper of _fill_textures keeps it instead of uploading),
         then the colour table, so the first draw has nothing to do. Deletes the texture when
@@ -1114,10 +1641,39 @@ class Prefetcher:
             if not self._can_place(t):
                 return True  # the cache cannot hold it beside the shown one: read as before
             self._head_for(t)
+            self._why = "blocks"
             return False
         if self._hint == t:
             self._hint = None
-        return all(check(t) for check in self.ready_extra)
+        ok = all(check(t) for check in self.ready_extra)
+        if not ok:
+            self._why = "texture"
+        return ok
+
+    def in_memory(self, t):
+        """True when time point t can be shown without a read on the main thread: its blocks are in
+        memory (or cannot come: not in the store). The scrub gate's question; unlike `ready` it asks
+        nothing of the later stages and does not steer the read-ahead."""
+        return (self.closed or not self._requests or t == self._cur
+                or self._state(t) != "wait")
+
+    def trace_state(self, t):
+        """(resident, textured) of time point t for the `step` / `scrub` events (tracing only):
+        its blocks are all in memory (the gate's meaning), and every shown channel has a texture."""
+        textured = all(
+            texture_for(self.series[c].maps[t], r[2]) for c, r in self._requests.items()
+            if self.series[c].maps[t] is not None)
+        return self._state(t) == "ready", textured
+
+    def head_for(self, t):
+        """A scrub heads for t: read it next (`_head_for`, whether or not `_can_place` it)."""
+        self._scrub_target = t
+        self._head_for(t)
+
+    def scrub_stepped(self):
+        """The slider moved this series (player.note_scrub): keep the garbage collector frozen for
+        PLAYER_ACTIVE_S. Not a player: play mode is not entered."""
+        self._scrub_at = time.monotonic()
 
     def set_loop(self, loop):
         """The player goes round time points loop = (first, last) (None: the whole series, or not
@@ -1144,7 +1700,7 @@ class Prefetcher:
         if self._hint == t:
             return
         if t in self._wanted:
-            if self._wanted.index(t) < self._in_flight:
+            if self._wanted.index(t) < self._flight():
                 return  # among the first to be read, or running: nothing to change
         self._hint = t
         self._signature = None  # replan at the next tick
@@ -1158,13 +1714,43 @@ class Prefetcher:
         sub, origin, size, step = shape
         return v.data.available_subsamplings[sub], origin, size, step
 
+    def _is_own(self, key):
+        """True for the block of a channel's own region at a time point where it is not the block
+        shown (`_state` needs both; the own one is small)."""
+        try:
+            grid = key[0]
+            cur = self._requests.get(grid.c)
+            if cur is None:
+                return False
+            return (key == self._key(grid.c, grid.t, self._own_region[grid.c])
+                    and key != self._key(grid.c, grid.t, cur[2]))
+        except Exception:
+            return False
+
+    def _time_urgency(self, t):
+        """How far time point t is from being needed: its steps ahead; under a resident plan its
+        index in the plan, and `nt` more than its steps ahead when it is not in it."""
+        if self._plan_kind != "resident":
+            return schedule.score(t, self._cur, self._dir, self.nt, self._loop)
+        # round the loop, the whole series for no loop: the time point just passed is the one
+        # needed last, not (as behind the shown one on a plain plan) the next after it
+        score = schedule.score(t, self._cur, self._dir, self.nt, self._loop or (0, self.nt - 1))
+        if self._rank_src is not self._wanted:
+            self._rank_src = self._wanted
+            self._rank = {w: i for i, w in enumerate(self._wanted)}
+        rank = self._rank.get(t)
+        return self.nt + score if rank is None else float(rank)
+
     def _urgency(self, key):
         grid = key[0]
+        if self._is_own(key):
+            # never stale, and below every shown block: evicted last
+            return self._time_urgency(grid.t) - 2 * self.nt
         cur = self._requests.get(grid.c)
         stale = 0.0 if cur is None or cur[0] == grid.level else 1e6
         if grid.t == self._hint:
             return stale + 0.5  # the player is waiting for it: next after the shown one
-        return stale + schedule.score(grid.t, self._cur, self._dir, self.nt, self._loop)
+        return stale + self._time_urgency(grid.t)
 
     def _retry_due(self):
         return bool(self._empty) and time.monotonic() - self._empty_checked > EMPTY_RETRY_S
@@ -1198,11 +1784,32 @@ class Prefetcher:
                     self._todo.append(key)
         self._todo.reverse()  # pop() takes the most urgent
 
+    def _own_slots(self, limit):
+        """Own-region blocks read at once: OWN_IN_FLIGHT beside big shown blocks, else as many as
+        the shown ones (`limit`)."""
+        return OWN_IN_FLIGHT if self._big_blocks else max(OWN_IN_FLIGHT, limit)
+
     def _submit(self):
         """Start reads, most urgent first, until the limit on blocks in flight."""
         limit = self._in_flight_limit()
-        while self._todo and len(self._inflight) < limit:
-            self._start(self._todo.pop())
+        own_slots = self._own_slots(limit)
+        own = sum(1 for key in self._inflight if self._is_own(key))
+        shown = len(self._inflight) - own
+        kept = []  # blocks whose kind has no free slot: they stay, in order
+        while self._todo and (shown < limit or own < own_slots):
+            key = self._todo.pop()
+            if self._is_own(key):
+                if own >= own_slots:
+                    kept.append(key)
+                    continue
+                own += 1
+            else:
+                if shown >= limit:
+                    kept.append(key)
+                    continue
+                shown += 1
+            self._start(key)
+        self._todo.extend(reversed(kept))
 
     def _play_span(self):
         """Time points of the plan the player reaches next: the shown one and AHEAD_FRAMES more (at
@@ -1218,6 +1825,9 @@ class Prefetcher:
         now = time.monotonic()
         if not self._player_active(now):
             self._play_pending = True  # a player starts: the next tick goes to play mode
+            tr = _trace.active
+            if tr is not None:
+                tr.event("player", state="start", loop=self._loop)
         self._player_at = now
 
     def _player_active(self, now):
@@ -1242,7 +1852,7 @@ class Prefetcher:
         up = self._uploader
         if up is None or not self._playing_now(time.monotonic()):
             return
-        keep = set(self._wanted[:self._play_span()])
+        keep = set(self._ahead_order()[:self._play_span()])
         keep.add(self._cur)
         up.cancel(lambda item: item[1] in keep)
 
@@ -1263,20 +1873,40 @@ class Prefetcher:
         self._reads_held = False
         return False
 
+    def _flight(self):
+        """Blocks that may be read at once: through the decode pool, its limit; else _in_flight."""
+        return self._decode_flight if self._decode_on() else self._in_flight
+
     def _in_flight_limit(self):
-        """Blocks to read at once now: _in_flight, but IN_FLIGHT_QUIET while a series plays and the
-        time points it reaches next are all in memory (the player is not waiting for a read)."""
+        """Blocks to read at once now: `_flight()` (the decode pool's limit while it serves, else
+        _in_flight), but IN_FLIGHT_QUIET while a series plays and the time points it reaches next are
+        all in memory (the player is not waiting for a read). The cap holds with the pool too:
+        without it the pool reads the evicted time points of a loop at its full limit while the
+        player replays, and the replay slows (cap 70 GB, pass 2: 9.4 fps against 13.6)."""
+        if self._decode is not None:
+            self._note_decode()
+        flight = self._flight()
         now = time.monotonic()
-        if (self._in_flight > IN_FLIGHT_QUIET and self._playing_now(now)
-                and all(self._state(t) != "wait" for t in self._wanted[1:self._play_span()])):
+        if (flight > IN_FLIGHT_QUIET and self._playing_now(now)
+                and all(self._state(t) != "wait" for t in self._ahead_order()[1:self._play_span()])):
             return IN_FLIGHT_QUIET
-        return self._in_flight
+        return flight
 
     def _submit_hint(self):
         """Start the reads of the time point the player waits for at once, whatever is in flight
         (they are the first of the todo list: its urgency is next after the shown one)."""
+        own_slots = self._own_slots(self._in_flight_limit())
+        own = sum(1 for key in self._inflight if self._is_own(key))
+        kept = []
         while self._todo and self._todo[-1][0].t == self._hint:
-            self._start(self._todo.pop())
+            key = self._todo.pop()
+            if self._is_own(key):
+                if own >= own_slots:
+                    kept.append(key)
+                    continue
+                own += 1
+            self._start(key)
+        self._todo.extend(reversed(kept))
 
     def _start(self, key):
         if key in self.cache.data or key in self._inflight:
@@ -1310,33 +1940,63 @@ class Prefetcher:
     def _read(self, key, out):
         grid, origin, size, step = key
         try:
+            decoded = None
+            report = {}  # the read's report (chunks, missing, bytes), kept for the trace
+            tr = _trace.active
             t0 = time.perf_counter()
-            if out is None:
-                m, complete = grid.read_ahead(origin, size, step)
-            else:
-                m, complete = grid.read_ahead(origin, size, step, out=out)
+            if self._decode_on():
+                try:
+                    decoded = self._decode.read(grid, origin, size, step, out, report=report)
+                except PoolUnavailable as e:
+                    decoded = None  # read it here
+                    if tr is not None:
+                        tr.event("decode_fallback", c=grid.c, t=grid.t, level=grid.level,
+                                 reason=str(e))
+            thread = threading.current_thread().name
+            if decoded is not None:
+                m, complete, triple, read_s, hist_s = decoded
+                stats = make_stats_from(*triple) if complete and triple is not None else None
+                self.timings.append((grid.t, read_s, hist_s))
+                # info: (read start on the perf_counter clock, read s, histogram s, encoded bytes
+                # (None: not counted), thread) for the trace
+                info = (t0, read_s, hist_s, report.get("bytes"), thread)
+                self._note_report(key, report)
+                self._done.put((key, m if complete else None, stats, None, out, info))
+                return
+            t0 = time.perf_counter()
+            kw = {} if out is None else {"out": out}
+            if _takes_extra(grid):
+                kw["extra"] = report = {}
+            m, complete = grid.read_ahead(origin, size, step, **kw)
             t1 = time.perf_counter()
             stats = None
             if complete:
                 from .stats import can_count
                 if can_count(m):
                     stats = make_stats(m)
-            self.timings.append((grid.t, t1 - t0, time.perf_counter() - t1))
-            self._done.put((key, m if complete else None, stats, None, out))
+            hist_s = time.perf_counter() - t1
+            self.timings.append((grid.t, t1 - t0, hist_s))
+            info = (t0, t1 - t0, hist_s, report.get("bytes"), thread)
+            self._note_report(key, report)
+            self._done.put((key, m if complete else None, stats, None, out, info))
         except BaseException as e:  # reported on the main thread
-            self._done.put((key, None, None, e, out))
+            self._done.put((key, None, None, e, out, None))
 
     def _take_results(self):
         took = False
         while True:
             try:
-                key, m, stats, error, out = self._done.get_nowait()
+                key, m, stats, error, out, *rest = self._done.get_nowait()
             except queue.Empty:
                 break
             took = True
             self._inflight.pop(key, None)
             self._outs.pop(key, None)
+            tr = _trace.active
+            report = self._reports.pop(key, None) if self._reports else None
             if error is not None:
+                if tr is not None:
+                    self._trace_drop(tr, key, "error")
                 if not self._failed:
                     self._failed = True
                     self.session.logger.warning(f"NGFF prefetch read failed: {error!r}")
@@ -1346,19 +2006,78 @@ class Prefetcher:
                 self.cache.give_back(out)
                 continue
             grid, origin, size, step = key
+            if m is not None and rest and rest[0] is not None:
+                self._count_block(key, m, rest[0])
+            if tr is not None and rest and rest[0] is not None:
+                self._trace_block(tr, key, m, rest[0], report)
             if m is None:
+                if tr is not None:
+                    self._trace_drop(tr, key, "empty")
                 self._empty[key] = time.monotonic()  # not written yet: look again later
                 self.cache.give_back(out)
                 continue
             self._empty.pop(key, None)
             if key in self.cache.data or grid.t not in set(self._wanted):
+                if tr is not None:
+                    self._trace_drop(tr, key, "dup" if key in self.cache.data else "unwanted")
                 self.cache.give_back(m)
                 continue
             grid.cache_data(m, origin, size, step)
             self.reads += 1
+            if tr is not None:
+                self._trace_block_event(tr, "handed", key)
             if stats is not None:
                 self._set_stats(m, stats)
         return took
+
+    def _note_report(self, key, report):
+        """Keep the read's report (chunks, missing) for the `block` event, while tracing."""
+        if _trace.active is not None:
+            self.__dict__.setdefault("_reports", {})[key] = report
+
+    def _trace_block_event(self, tr, name, key, **fields):
+        try:
+            grid = key[0]
+            tr.event(name, c=grid.c, t=grid.t, level=grid.level,
+                     kind="own" if self._is_own(key) else "shown", **fields)
+        except Exception:
+            pass  # a hook never breaks reading
+
+    def _trace_block(self, tr, key, m, info, report):
+        """The `block` event: one read, as `_read` timed it (`info`), with its report."""
+        t0, read_s, hist_s, enc, thread = info
+        report = report or {}
+        self._trace_block_event(
+            tr, "block", key, thread=thread, start=round(t0 - tr.t0, 3),
+            read_ms=round(1000 * read_s, 3), hist_ms=round(1000 * hist_s, 3), enc_bytes=enc,
+            dec_bytes=None if m is None else int(getattr(m, "nbytes", 0)),
+            chunks=report.get("chunks"), missing=report.get("missing"))
+
+    def _trace_drop(self, tr, key, reason):
+        self._trace_block_event(tr, "drop", key, reason=reason)
+
+    def _count_block(self, key, m, info):
+        """Add a block that was read (`info` as _read made it) to `block_stats`, and to
+        `rereads_by` when this (channel, time point, level, kind) was read before."""
+        try:
+            grid = key[0]
+            level = grid.level
+            kind = "own" if self._is_own(key) else "shown"
+            if self.block_stats is None:
+                self.block_stats, self._seen, self.rereads_by = {}, set(), {}
+            row = self.block_stats.setdefault(level, [0, 0.0, 0.0, 0, 0])
+            row[0] += 1
+            row[1] += info[1]
+            row[2] += info[2]
+            row[3] += info[3] or 0
+            row[4] += int(getattr(m, "nbytes", 0))
+            seen = (grid.c, grid.t, level, kind)
+            if seen in self._seen:
+                self.rereads_by[level] = self.rereads_by.get(level, 0) + 1
+            else:
+                self._seen.add(seen)
+        except Exception:
+            pass  # a counter never breaks reading
 
     def _set_stats(self, m, stats):
         ident = id(m)
@@ -1406,21 +2125,35 @@ class Prefetcher:
         """A histogram of block m to use at once, on the main thread: the prefetched one, else the
         one being counted (waited for up to STATS_WAIT_S), else a cheap estimate from a small
         sample (make_stats(approx=True)); never the exact walk of the whole block."""
+        counts = _trace.COUNTS
+        counts.stats_now_n += 1
         ms = self.stats_for(m)
         if ms is not None:
             return ms
         root = _root(m)
         item = self._stats_pending.get(id(root))
+        waited = 0.0
         if item is not None and item[0] is root:
+            t0 = time.perf_counter()
             try:
                 item[1].result(timeout=STATS_WAIT_S)
             except Exception:
                 pass
+            waited = time.perf_counter() - t0
+            counts.stats_now_s += waited
             self._collect_stats()
             ms = self.stats_for(m)
             if ms is not None:
+                self._trace_stats_now(waited, False)
                 return ms
+        counts.stats_approx_n += 1
+        self._trace_stats_now(waited, True)
         return make_stats(m, approx=True)
+
+    def _trace_stats_now(self, waited, approx):
+        tr = _trace.active
+        if tr is not None:
+            tr.event("stats_now", wait_ms=round(1000 * waited, 3), approx=approx)
 
     def stats_for(self, m):
         """Prefetched statistics when m is a whole prefetched block, else None."""
@@ -1533,6 +2266,7 @@ def start(session, models, on_view=None):
     prefetcher = Prefetcher(session, series, budget, on_view)
     live = [p for p in getattr(session, "ngff_prefetchers", []) if not p.closed]
     session.ngff_prefetchers = live + [prefetcher]
+    _trace.attach(prefetcher)  # samples it when a trace runs; CHIMERAX_NGFF_TRACE starts one
     session.logger.info(f"Reading time points ahead in the background "
                         f"(up to {budget / 2**30:.0f} GB of memory and "
                         f"{(gpu_cap_bytes() or 0) / 2**30:.0f} GB of video memory)")
