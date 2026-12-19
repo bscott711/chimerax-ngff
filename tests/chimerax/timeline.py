@@ -4,6 +4,14 @@ Loaded by those scripts when NGFF_TIMELINE=<out.json> is set; not a script of it
   NGFF_TIMELINE            output JSON (the hooks are off when unset)
   NGFF_TIMELINE_SAMPLE_MS  sampler period in ms (default 100)
   NGFF_TIMELINE_MOUNT      mount whose server-side read bytes are sampled (default /mmfs1/scratch)
+  NGFF_RESIZE_AT_S         seconds after install() at which the main window is resized
+                           (unset = no resize)
+  NGFF_RESIZE_DW           pixels added to the main window's width at that resize (default 40,
+                           may be negative)
+  NGFF_RESIZE_DH           pixels added to the main window's height (default 40, may be negative)
+  NGFF_FREEZE_STACKS       path of the stacks file; faulthandler dumps all thread stacks into it
+                           on SIGUSR1 and a beat file `<that path>.beat` is rewritten every
+                           100 ms (see watchdog.py)
 A 100 ms sampler on the main thread (QTimer) plus hooks that log, with exact times:
   - each block handed to the cache (NGFFGrid.cache_data): the "ready" time of (c, t, level)
   - each block evicted from the cache (FrameCache.remove_data), who asked, and what kind of block it
@@ -15,8 +23,10 @@ report, session, requested_level are read from there at each use: some are rebou
 Every probe of a private attribute of the bundle stays inside try/except and stores `error`.
 """
 
+import faulthandler
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -228,10 +238,88 @@ class Timeline:
         self.data["evictions"].append(rec)
         return stock_remove(cache, d)
 
+    def _arm_freeze_capture(self):
+        """With NGFF_FREEZE_STACKS set: dump all thread stacks into that file on SIGUSR1 and rewrite
+        `<path>.beat` every 100 ms from the main thread, so an outside watchdog sees a frozen
+        event loop."""
+        g = self.g
+        path = os.environ.get("NGFF_FREEZE_STACKS", "").strip()
+        if not path:
+            return
+        try:
+            self._stacks_file = open(path, "w")
+            faulthandler.register(signal.SIGUSR1, file=self._stacks_file, all_threads=True)
+            self._beat_fd = os.open(path + ".beat", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+
+            def tick():
+                # fixed width, so a reader never sees a torn line
+                line = f"{os.getpid()} {time.time():020.6f}\n"
+                os.pwrite(self._beat_fd, line.encode(), 0)
+
+            tick()
+            tm = QTimer()
+            tm.timeout.connect(tick)
+            tm.start(100)
+            g["keep"].append(tm)
+            self._beat_timer = tm
+            self.data["freeze_capture"] = {
+                "stacks": path,
+                "beat": path + ".beat",
+                "pid": os.getpid(),
+            }
+        except Exception as e:
+            self.data["freeze_capture"] = {"error": repr(e)}
+            g["report"](f"TIMELINE note freeze capture not armed: {e!r}")
+
+    def _arm_resize(self):
+        """With NGFF_RESIZE_AT_S set: resize the main window once, that many seconds from now, and
+        record the call and its return times under data["resize"]."""
+        g = self.g
+        at_env = os.environ.get("NGFF_RESIZE_AT_S", "").strip()
+        if not at_env:
+            return
+        report = g["report"]
+        try:
+            at = float(at_env)
+            dw = int(os.environ.get("NGFF_RESIZE_DW", "40"))
+            dh = int(os.environ.get("NGFF_RESIZE_DH", "40"))
+            rec = {"at_s": at, "dw": dw, "dh": dh, "armed_at": g["rel"](time.perf_counter())}
+            self.data["resize"] = rec
+
+            def do_resize():
+                try:
+                    mw = g["session"].ui.main_window
+                    w, h = mw.width(), mw.height()
+                    rec["before"] = [w, h]
+                    call_at = g["rel"](time.perf_counter())
+                    rec["call_at"] = call_at
+                    mw.resize(w + dw, h + dh)
+                    return_at = g["rel"](time.perf_counter())
+                    rec["return_at"] = return_at
+                    rec["after"] = [mw.width(), mw.height()]
+                    report(
+                        f"TIMELINE resize at {call_at:.3f} s: {w}x{h} -> {w + dw}x{h + dh}, "
+                        f"returned after {return_at - call_at:.3f} s"
+                    )
+                except Exception as e:
+                    rec["error"] = repr(e)
+                    report(f"TIMELINE resize failed: {e!r}")
+
+            tm = QTimer()
+            tm.setSingleShot(True)
+            tm.timeout.connect(do_resize)
+            tm.start(int(at * 1000))
+            g["keep"].append(tm)
+            self._resize_timer = tm
+        except Exception as e:
+            self.data.setdefault("resize", {})["error"] = repr(e)
+            report(f"TIMELINE resize not armed: {e!r}")
+
     def install(self):
         g = self.g
         report = g["report"]
         data = self.data
+        self._arm_freeze_capture()
         try:
             from chimerax.ngff.grid import NGFFGrid
 
@@ -269,6 +357,7 @@ class Timeline:
         tm.start(self.sample_ms)
         g["keep"].append(tm)
         self.timer = tm
+        self._arm_resize()
 
     def finish(self, extra=None):
         g = self.g

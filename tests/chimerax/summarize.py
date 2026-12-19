@@ -12,6 +12,9 @@ that is null fails its check; a key that does not belong to a run's kind (a drag
 is skipped for that run, and fails when no run has it. --w0a summarizes the wave-0 runs c1 c6 c9 s1 s3 and
 checks the numbers the wave-0 findings quote for them.
 
+Both kinds:
+  max_main_gap_s (largest main-thread gap: the timeline's beats_over_20ms and consecutive 100 ms
+    sampler times; a freeze of the main thread shows here)
 Playback metrics:
   pass1_fps, replay_fps_min (min over passes 2+), pass_fps.N (fps of pass N, 1-based)
   stalls_over_100ms (heartbeat gaps over 100 ms while the passes ran, all passes), gl_errors
@@ -64,6 +67,7 @@ PLAYBACK_KEYS = {
     "settle_s",
     "fine_replay_fps_min",
     "fine_pass1_fps",
+    "max_main_gap_s",
 }
 SCRUB_KEYS = {
     "drag_sync_reads",
@@ -72,6 +76,7 @@ SCRUB_KEYS = {
     "drag_target_latency_median_ms",
     "drag_fps",
     "gl_errors",
+    "max_main_gap_s",
 }
 
 
@@ -107,6 +112,18 @@ def load(path):
     if docs[0] is None and docs[1] is None:
         raise SystemExit(f"summarize: neither {run} nor {tl} exists")
     return os.path.basename(run)[: -len(".json")], docs[0], docs[1]
+
+
+def max_main_gap_s(tl):
+    """Longest time the main thread did not return to its event loop: the larger of the
+    timeline's beats_over_20ms gaps and the gaps between consecutive sampler ticks; None
+    without either."""
+    if tl is None:
+        return None
+    gaps = [g for g, _ in tl.get("beats_over_20ms") or []]
+    at = [s["at"] for s in tl.get("samples") or []]
+    gaps += [at[i + 1] - at[i] for i in range(len(at) - 1)]
+    return max(gaps) if gaps else None
 
 
 def line_value(doc, key):
@@ -241,6 +258,7 @@ def playback_metrics(run, tl):
         if p1 and p1.get("frame_records")
         else None
     )
+    m["max_main_gap_s"] = max_main_gap_s(tl)
     return m, passes, ev
 
 
@@ -278,6 +296,7 @@ def scrub_metrics(run, tl):
     else:
         v = line_value(run or tl, "gl_errors")
         m["gl_errors"] = None if v is None else int(v)
+    m["max_main_gap_s"] = max_main_gap_s(tl)
     return m, actions, doc.get("drags") or []
 
 
