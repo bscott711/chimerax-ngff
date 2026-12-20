@@ -1983,3 +1983,25 @@ def test_the_prefetcher_warms_the_reserve_too(prefetch, gl, monkeypatch):
         pf._warm_pool()
     up = pf._uploader
     assert len(up.pool) == up.pool_limit + 2 and all(b.warm for b in up.pool)
+
+
+def test_release_for_resize_leaves_only_the_shown_textures_and_no_buffers(
+    prefetch, gl, monkeypatch
+):
+    monkeypatch.setattr(prefetch, "free_video_memory", lambda render: None)
+    monkeypatch.setattr(prefetch, "_gl_finish", lambda: None)
+    pf = make(prefetch, gl, pool=2)
+    shown = gl.alloc_texture((2, 2, 2), np.uint8, True)  # a displayed volume's own texture
+    pf.series[0].maps[0].display = True
+    for t in (1, 2, 3):
+        put(pf, t)
+    pf._upload_ahead()
+    pf._upload_ahead()  # two uploads in flight, each with a texture and its buffers
+    assert pf._uploader.entries and len(gl.textures) > 1 and gl.pbos
+    old = pf._uploader
+    pf.release_for_resize()
+    assert set(gl.textures) == {shown.id}
+    assert gl.pbos == {} and not gl.mapped
+    assert pf._uploader is None and pf._upload_ok
+    pf._ensure_uploader(pf.session.main_view.render)
+    assert isinstance(pf._uploader, upload.Uploader) and pf._uploader is not old

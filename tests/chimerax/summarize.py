@@ -15,7 +15,13 @@ checks the numbers the wave-0 findings quote for them.
 Both kinds:
   max_main_gap_s (largest main-thread gap: the timeline's beats_over_20ms and consecutive 100 ms
     sampler times; a freeze of the main thread shows here)
+  main_gaps_over_100ms ([start_s, gap_s] of every beats_over_20ms gap of 0.1 s or more),
+    resize_stalls_over_100ms (those starting from 0.2 s before to 10 s after the timeline's `resize`
+    call; null without a resize), resize_phase (the sampler's phase at the call)
 Playback metrics:
+  resize_recover_s (call to the first frame change after which the drawn frame changes at 15 per
+    second or more for 1 s), fps_after_resize (frame changes per second from 5 s to 10 s after the
+    resize call)
   pass1_fps, replay_fps_min (min over passes 2+), pass_fps.N (fps of pass N, 1-based)
   stalls_over_100ms (heartbeat gaps over 100 ms while the passes ran, all passes), gl_errors
   max_frame_gap_s (largest gap between consecutive first-ok draws in passes 2+)
@@ -68,6 +74,11 @@ PLAYBACK_KEYS = {
     "fine_replay_fps_min",
     "fine_pass1_fps",
     "max_main_gap_s",
+    "main_gaps_over_100ms",
+    "resize_stalls_over_100ms",
+    "resize_phase",
+    "resize_recover_s",
+    "fps_after_resize",
 }
 SCRUB_KEYS = {
     "drag_sync_reads",
@@ -77,6 +88,9 @@ SCRUB_KEYS = {
     "drag_fps",
     "gl_errors",
     "max_main_gap_s",
+    "main_gaps_over_100ms",
+    "resize_stalls_over_100ms",
+    "resize_phase",
 }
 
 
@@ -124,6 +138,89 @@ def max_main_gap_s(tl):
     at = [s["at"] for s in tl.get("samples") or []]
     gaps += [at[i + 1] - at[i] for i in range(len(at) - 1)]
     return max(gaps) if gaps else None
+
+
+def main_gaps_over(tl, limit=0.1):
+    """[[start_s, gap_s]] of every beats_over_20ms gap of `limit` s or more, in time order
+    (start = the beat's end time less the gap); [] if none; None without a timeline."""
+    if tl is None:
+        return None
+    gaps = [[round(end - g, 3), g] for g, end in tl.get("beats_over_20ms") or [] if g >= limit]
+    return sorted(gaps)
+
+
+def resize_call_at(tl):
+    """The resize call's time in the timeline's clock, or None."""
+    rec = (tl or {}).get("resize")
+    return None if not rec else rec.get("call_at")
+
+
+def resize_stalls(tl, limit=0.1, before=0.2, after=10.0):
+    """The main_gaps_over entries starting from `before` s before to `after` s after the resize call
+    (edges included); None when the timeline has no resize call."""
+    call_at = resize_call_at(tl)
+    if call_at is None:
+        return None
+    eps = 1e-6
+    return [
+        gap
+        for gap in main_gaps_over(tl, limit)
+        if call_at - before - eps <= gap[0] <= call_at + after + eps
+    ]
+
+
+def resize_phase(tl):
+    """The phase of the last sampler record at or before the resize call; None without either."""
+    call_at = resize_call_at(tl)
+    if call_at is None:
+        return None
+    phase = None
+    for s in tl.get("samples") or []:
+        if s["at"] <= call_at:
+            phase = s.get("phase")
+    return phase
+
+
+def frame_changes(run, tl):
+    """Times of the ok draws whose time point differs from the previous ok draw's; None without
+    draws. Draw times are `at`, the clock of the timeline (both are seconds since the script's
+    start)."""
+    draws = (run or {}).get("draws") or (tl or {}).get("draws")
+    if not draws:
+        return None
+    times, prev = [], None
+    for d in sorted(draws, key=lambda d: d["at"]):
+        if not d.get("ok"):
+            continue
+        if d["t"] != prev:
+            times.append(d["at"])
+        prev = d["t"]
+    return times
+
+
+def resize_recover_s(run, tl, fps=15.0, window=1.0):
+    """Seconds from the resize call to the earliest frame change w0 (at or after the call) such that
+    `fps * window` or more frame changes fall in [w0, w0 + window); None without a resize or such a
+    window."""
+    call_at = resize_call_at(tl)
+    changes = frame_changes(run, tl)
+    if call_at is None or changes is None:
+        return None
+    for w0 in (c for c in changes if c >= call_at):
+        if sum(w0 <= c < w0 + window for c in changes) >= fps * window:
+            return round(w0 - call_at, 3)
+    return None
+
+
+def fps_after_resize(run, tl, start=5.0, length=5.0):
+    """Frame changes per second in [call_at + start, call_at + start + length); None without a
+    resize or draws."""
+    call_at = resize_call_at(tl)
+    changes = frame_changes(run, tl)
+    if call_at is None or changes is None:
+        return None
+    lo = call_at + start
+    return sum(lo <= c < lo + length for c in changes) / length
 
 
 def line_value(doc, key):
@@ -259,6 +356,11 @@ def playback_metrics(run, tl):
         else None
     )
     m["max_main_gap_s"] = max_main_gap_s(tl)
+    m["main_gaps_over_100ms"] = main_gaps_over(tl)
+    m["resize_stalls_over_100ms"] = resize_stalls(tl)
+    m["resize_phase"] = resize_phase(tl)
+    m["resize_recover_s"] = resize_recover_s(run, tl)
+    m["fps_after_resize"] = fps_after_resize(run, tl)
     return m, passes, ev
 
 
@@ -297,11 +399,26 @@ def scrub_metrics(run, tl):
         v = line_value(run or tl, "gl_errors")
         m["gl_errors"] = None if v is None else int(v)
     m["max_main_gap_s"] = max_main_gap_s(tl)
+    m["main_gaps_over_100ms"] = main_gaps_over(tl)
+    m["resize_stalls_over_100ms"] = resize_stalls(tl)
+    m["resize_phase"] = resize_phase(tl)
     return m, actions, doc.get("drags") or []
 
 
 def fmt(v, digits=2):
     return "-" if v is None else (f"{v:.{digits}f}" if isinstance(v, float) else str(v))
+
+
+def print_resize(m):
+    for key in (
+        "main_gaps_over_100ms",
+        "resize_stalls_over_100ms",
+        "resize_phase",
+        "resize_recover_s",
+        "fps_after_resize",
+    ):
+        if m.get(key) is not None:
+            print(f"  {key}: {m[key]}")
 
 
 def print_playback(name, passes, ev, m):
@@ -323,6 +440,7 @@ def print_playback(name, passes, ev, m):
         f"(settle {fmt(m['settle_s'], 3)} s); gap median from press {fmt(m['gap_median_ms_from_press'], 0)} ms; "
         f"max frame gap after pass 1 {fmt(m['max_frame_gap_s'], 3)} s"
     )
+    print_resize(m)
 
 
 def print_scrub(name, actions, drags, m):
@@ -363,6 +481,7 @@ def print_scrub(name, actions, drags, m):
             f"{d['draw_gap_ms_max']} ms; sync reads {len(d['sync_reads'])}; stalls>100ms {d['beat_gaps_over_100ms']} "
             f"(max {d['max_beat_gap_ms']} ms)"
         )
+    print_resize(m)
 
 
 def summarize(path):

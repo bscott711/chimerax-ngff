@@ -348,6 +348,12 @@ Settings (environment variables):
 | `CHIMERAX_NGFF_IN_FLIGHT` | blocks read at once for smaller blocks (half resolution and below: 54 MB at level 1); default sized by bytes, about 2 GiB in flight, 4 to 8 blocks |
 | `CHIMERAX_NGFF_DECODE_PROCS` | child Python processes that decode the blocks the read-ahead reads from a local store (the viewer's own interpreter then only copies each block, so playback keeps its frame rate while many are read at once); default off (the viewer decodes the blocks itself, as before); set it to e.g. `8` to `32` to decode in child processes (used from 4 on). A remote (S3) store, a mirror, or a child that cannot start (no `opym` in ChimeraX's Python, no interpreter) is read in the viewer, logged once. With the processes serving, up to 16 blocks are read at once whatever `CHIMERAX_NGFF_IN_FLIGHT_BIG` and `CHIMERAX_NGFF_IN_FLIGHT` say, and the quiet cap applies while playing as without the pool. Blocks pass through `/dev/shm` (`ngffdec_<pid>_<n>`, removed after each read and, for a crashed viewer, at the next start) |
 
+### Window resizes under DCV
+
+Under Amazon DCV a window resize makes the NVIDIA driver move every idle 3-D texture to host memory, which takes tens
+of seconds when many time points are textured. The bundle frees the textures of the hidden time points just before the
+resize, so the stall is about a second; they are rebuilt afterwards. `CHIMERAX_NGFF_RESIZE_GUARD=0` turns this off.
+
 ### Seeing what playback does: `ngff status` and `ngff trace`
 
 `ngff status [json true] [file PATH]` logs one line per open series: the shown time point and level, which time
@@ -359,7 +365,8 @@ the command returns the dict, so a script can use `run(session, "ngff status")`.
 `interval` ms (default 250, at least 50; every 4th is a heavy one that scans the series), and events: `block` (each read,
 with level, bytes and times), `handed`, `drop`, `evict` (with its cause), `step` / `scrub`, `hold` (a frame the gate
 held), `shown` (with its latency), `stall` (a frame of at least `stall` ms, default 100, with where the time went),
-`gc`, `replan`, `sync_read`, `tex_fill`, `tex_install`, `player`. `PATH` is a `.jsonl` file or a folder (a file named
+`gc`, `replan`, `sync_read`, `tex_fill`, `tex_install`, `player`, `resize` (textures freed before a window resize:
+`freed`, `uploader`, `finish_s`). `PATH` is a `.jsonl` file or a folder (a file named
 by time is made in it); without it the file goes to `~/ngff-trace/` (never the NFS scratch, so a trace cannot add to
 the load it measures). `events false` keeps the samples only. `ngff trace stop` flushes the file, writes a `summary`
 record (and `<file>.summary.json`, rewritten every 30 s so a killed ChimeraX still leaves it) and logs a 5-line digest.
