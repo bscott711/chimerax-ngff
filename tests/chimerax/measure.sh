@@ -1,5 +1,5 @@
 #!/bin/sh
-# One measured GUI run of playback.py or scrub.py, the same way every time, with its raw files kept.
+# One measured GUI run of playback.py, scrub.py or resize_recover.py, the same way every time, with its raw files kept.
 #
 #   NGFF_PLAYBACK_STORE=<store> NGFF_ISO=<isolated install dir> [NGFF_LOCK_DIR=<dir>] \
 #     tests/chimerax/measure.sh <case> <out-dir>
@@ -39,6 +39,8 @@
 #   scrub-resident  scrub.py resident     scrub-cold  scrub.py cold (evicted)     scrub-cap  scrub.py cap, cache 40 GB
 #   scrub-resize    scrub-resident with a scripted main-window resize at 30 s (NGFF_RESIZE_AT_S)
 #   scrub-first-launch  scrub-resident with NGFF_FIRST_LAUNCH=1 (no ui-1)
+#   resize-recover  resize_recover.py: the textures of time points shown after a main-window resize equal their block
+#                   (NGFF_RECOVER_NEG=1, NGFF_RECOVER_EXPECT_FREED=1, NGFF_RECOVER_REF=<json>: see the script)
 #   cap70-replay3   cache 70 GB, 100 frames, 3 passes, no evict
 #   wait25          cold, step 1, 100 frames, 25 s idle before Play
 # Writes <out-dir>/<case>.{json,timeline.json,out,env.txt,host.txt,evict.txt}, and with NGFF_FREEZE_STACKS
@@ -82,6 +84,7 @@ case "$case_name" in
         default NGFF_RESIZE_AT_S 30 ;;
     scrub-first-launch) script=scrub.py; default NGFF_SCRUB_MODE resident; default NGFF_PLAYBACK_PROFILE 1
         default NGFF_FIRST_LAUNCH 1 ;;
+    resize-recover) script=resize_recover.py ;;
     cap70-replay3) default CHIMERAX_NGFF_PREFETCH_GB 70; default NGFF_PLAYBACK_PASSES 3 ;;
     wait25) evict_levels="0 1 2"; default NGFF_PLAYBACK_WAIT 25 ;;
     *) echo "measure.sh: unknown case $case_name" >&2; exit 2 ;;

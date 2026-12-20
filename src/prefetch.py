@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from chimerax.map_data.datacache import Data_Cache
 
-from . import decodepool, schedule, upload
+from . import decodepool, resize_guard, schedule, upload
 from . import trace as _trace
 from .decodepool import PoolUnavailable
 
@@ -111,6 +111,11 @@ TRIM_BUDGET_S = 0.008
 # them for a while (4 in flight against 8) only slowed the first pass after a step change.
 FIRST_IMAGE_WAIT_S = 3.0
 GPU_RECHECK_S = 0.5  # how often the video memory window is re-sized while nothing changes
+# Under Amazon DCV a resize of the window or the graphics area makes the NVIDIA driver move every
+# idle texture to host memory on the main thread (30 to 47 s with 20 to 38 GB resident). The hidden
+# textures are freed first (release_for_resize) and no texture is built until the size has been
+# stable this long.
+RESIZE_HOLD_S = 0.5
 STATS_WAIT_S = 0.5  # the main thread waits this long for a histogram being counted
 # A full garbage collection walks every object in the process (hundreds of thousands in ChimeraX)
 # and holds the GIL for 60 to 100 ms, whichever thread's allocation trips it (reader threads
@@ -121,6 +126,13 @@ STATS_WAIT_S = 0.5  # the main thread waits this long for a histogram being coun
 GC_THAW_S = 3.0
 SPARE_MAX = 3  # evicted blocks kept to be read into again
 SPARE_MIN_BYTES = 16 * 2**20  # smaller blocks are not worth keeping
+
+
+def _gl_finish():
+    """Wait for the GPU to finish what it was given (a seam for tests)."""
+    from OpenGL import GL
+
+    GL.glFinish()
 
 
 _gc_owner = None  # the Prefetcher that froze the collector's objects, while its series plays
@@ -495,6 +507,8 @@ class Prefetcher:
     _player_at = float("-inf")  # when a player of this series last ran (player.note_step)
     _scrub_at = float("-inf")  # when the slider last moved this series (player.note_scrub)
     _trim_left = False  # _trim_images stopped at its budget: more textures to free next tick
+    _resize_hold_until = 0.0  # no texture is built before this time (release_for_resize)
+    _resize_warned = False  # the warning of a failed release_for_resize has been written
     _play_pending = False  # a player has started: the next tick goes to play mode
     _reads_held = False  # no reads yet: waiting for the first image (set in __init__)
     _born = 0.0
@@ -581,6 +595,10 @@ class Prefetcher:
                 v.data.data_cache = self.cache
                 _use_fast_stats(v, self)
         triggers = session.triggers
+        try:  # before the "new frame" handler below: the guard's own handler then runs first
+            resize_guard.register(session, self)
+        except Exception:
+            pass
         self._frame_handler = triggers.add_handler("new frame", self._on_new_frame)
         self._close_handler = triggers.add_handler("remove models", self._on_models_closed)
         try:  # stop reads that have not started when ChimeraX quits
@@ -854,6 +872,10 @@ class Prefetcher:
                 triggers.remove_handler(h)
             except Exception:
                 pass
+        try:
+            resize_guard.unregister(self.session, self)
+        except Exception:
+            pass
         for fut in self._inflight.values():
             fut.cancel()
         self._pool.shutdown(wait=False)
@@ -1088,6 +1110,8 @@ class Prefetcher:
     def _manage_textures(self, changed):
         """Keep video memory bounded and, when idle, draw the next time points ahead."""
         now = time.monotonic()
+        if now < self._resize_hold_until:
+            return  # a resize: nothing is built, uploaded, warmed or trimmed until it has settled
         view = self.session.main_view
         if view.render is None:  # no graphics (nogui): nothing to keep in video memory
             self._ahead_ok = False
@@ -1243,12 +1267,58 @@ class Prefetcher:
                     if not (t in keep or v is None or v.display or v._image is None)]
         done = 0
         for v in closable:
-            v.close_image()
-            v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+            self._close_image(v)
             done += 1
             if (done >= limit) if limit else (time.monotonic() - start >= TRIM_BUDGET_S):
                 break
         self._trim_left = done < len(closable)
+
+    def _close_image(self, v):
+        """Free the texture of a hidden volume."""
+        v.close_image()
+        v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+
+    def release_for_resize(self, source="resize"):
+        """The window or the graphics area is being resized (main thread only): free every hidden
+        time point's texture and the uploader's pixel buffers, wait for the GPU, and hold all
+        texture builds for RESIZE_HOLD_S from the end of this call (every call extends the hold).
+        The driver has nothing idle left to move to host memory. Never raises; returns the number
+        of textures freed."""
+        self._resize_hold_until = time.monotonic() + RESIZE_HOLD_S
+        freed, had_up, finish_s = 0, False, 0.0
+        try:
+            render = self.session.main_view.render
+            if self.closed or render is None:
+                return 0
+            t0 = time.perf_counter()
+            render.make_current()
+            for s in self.series:
+                for v in s.maps:
+                    if v is not None and not v.display and v._image is not None:
+                        self._close_image(v)
+                        freed += 1
+            if self._uploader is not None:
+                up, self._uploader = self._uploader, None
+                up.close()
+                had_up = True
+            self._gpu_checked = 0.0  # the first tick after the hold re-sizes the window and pool
+            self._trim_left = False
+            if freed or had_up:
+                f0 = time.perf_counter()
+                _gl_finish()
+                finish_s = time.perf_counter() - f0
+            tr = _trace.active
+            if tr is not None:
+                tr.event("resize", source=source, freed=freed, uploader=had_up,
+                         finish_s=round(finish_s, 4), s=round(time.perf_counter() - t0, 4))
+        except Exception as e:
+            if not self._resize_warned:
+                self._resize_warned = True
+                self.session.logger.warning(f"NGFF: freeing textures for a resize failed: {e!r}")
+            return 0
+        finally:
+            self._resize_hold_until = time.monotonic() + RESIZE_HOLD_S  # counted from the end
+        return freed
 
     def _drop_stale(self):
         """The shown region (its level or step) changed: free the textures of the other time points
@@ -1262,8 +1332,7 @@ class Prefetcher:
                 if v is None or v.display or v._image is None:
                     continue
                 if has_texture(v) and not texture_for(v, request[2]):
-                    v.close_image()
-                    v._style_when_shown = "image"  # so it is rebuilt if it is shown again
+                    self._close_image(v)
 
     def _draw_one_ahead(self):
         """Build the texture of the next time point that has its data in memory.

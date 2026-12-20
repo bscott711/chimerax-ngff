@@ -244,3 +244,139 @@ def test_a_tick_trims_what_is_left_without_a_resize(prefetch, monkeypatch):
     pf.session = types.SimpleNamespace(main_view=types.SimpleNamespace(render=object()))
     pf._manage_textures(False)
     assert len(closed) == 1 and pf._trim_left is True
+
+
+# -- the guard of a window resize (release_for_resize) --------------------------------------
+
+
+class ClosingUploader(Uploader):
+    def __init__(self):
+        super().__init__()
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def make_resizable(prefetch, monkeypatch, make_current=None):
+    pf, clock, closed = make_prefetcher(prefetch, monkeypatch, nt=6, cost=0.010)
+    warnings = []
+    made = []
+    pf.session = types.SimpleNamespace(
+        main_view=types.SimpleNamespace(
+            render=types.SimpleNamespace(make_current=make_current or (lambda: made.append(1)))
+        ),
+        logger=types.SimpleNamespace(warning=warnings.append),
+    )
+    pf._uploader = ClosingUploader()
+    finishes = []
+    monkeypatch.setattr(prefetch, "_gl_finish", lambda: finishes.append(clock.now))
+    return pf, clock, closed, finishes, warnings
+
+
+def test_release_for_resize_frees_every_hidden_texture_and_the_uploader(prefetch, monkeypatch):
+    pf, clock, closed, finishes, _ = make_resizable(prefetch, monkeypatch)
+    up = pf._uploader
+    pf.series[0].maps[2].display = True  # shown: kept
+    pf.series[1].maps[0].display = True
+    pf.series[0].maps[3]._image = None  # no texture: nothing to free
+    pf._gpu_checked = clock.now
+    pf._trim_left = True
+    assert pf.release_for_resize() == 12 - 3
+    assert len(closed) == 9
+    for s in pf.series:
+        for v in s.maps:
+            if v in closed:
+                assert v._image is None and v._style_when_shown == "image"
+            else:
+                assert not hasattr(v, "_style_when_shown")
+    assert pf.series[0].maps[2]._image is not None and pf.series[1].maps[0]._image is not None
+    assert up.closed == 1 and pf._uploader is None
+    assert len(finishes) == 1
+    assert pf._gpu_checked == 0.0 and pf._trim_left is False
+
+
+def test_a_second_call_in_the_hold_costs_no_finish_and_extends_the_hold(prefetch, monkeypatch):
+    pf, clock, _, finishes, _ = make_resizable(prefetch, monkeypatch)
+    pf.release_for_resize()
+    first = pf._resize_hold_until
+    clock.now += 0.2
+    assert pf.release_for_resize() == 0
+    assert len(finishes) == 1
+    assert pf._resize_hold_until == pytest.approx(first + 0.2)
+
+
+def test_the_hold_counts_from_the_end_of_the_release(prefetch, monkeypatch):
+    pf, clock, _, _, _ = make_resizable(prefetch, monkeypatch)
+
+    def slow_finish():
+        clock.now += 2.0
+
+    monkeypatch.setattr(prefetch, "_gl_finish", slow_finish)
+    start = clock.now
+    pf.release_for_resize()
+    assert pf._resize_hold_until == pytest.approx(clock.now + prefetch.RESIZE_HOLD_S)
+    assert clock.now > start + 2.0
+
+
+def _manage_setup(pf, clock, calls):
+    pf._ahead_ok = True
+    pf._draw_ahead = True
+    pf._gate_waited = float("-inf")
+    pf._upload_ok = False
+    pf._trim_left = True
+    pf._requests = {}
+    pf._warm_due = lambda changed: True
+    pf._guarded = lambda f: f()
+    pf._advance_uploads = lambda: calls.append("advance")
+    pf._ensure_uploader = lambda render: calls.append("ensure")
+    pf._resize_gpu = lambda *a: calls.append("resize_gpu")
+    pf._trim_images = lambda *a: calls.append("trim")
+    pf._draw_one_ahead = lambda: calls.append("draw_one")
+    pf._upload_active = lambda: False
+    pf._warm_pool = lambda: calls.append("warm")
+
+
+def test_manage_textures_waits_out_the_hold_then_resizes(prefetch, monkeypatch):
+    pf, clock, _, _, _ = make_resizable(prefetch, monkeypatch)
+    calls = []
+    _manage_setup(pf, clock, calls)
+    pf.release_for_resize()
+    pf._manage_textures(False)
+    pf._manage_textures(True)
+    clock.now += prefetch.RESIZE_HOLD_S / 2
+    pf._manage_textures(False)
+    assert calls == []
+    clock.now += prefetch.RESIZE_HOLD_S
+    pf._manage_textures(False)
+    assert calls[:2] == ["ensure", "resize_gpu"]  # _gpu_checked was reset: the window is re-sized
+
+
+def test_release_for_resize_without_graphics_closes_nothing(prefetch, monkeypatch):
+    pf, clock, closed, finishes, _ = make_resizable(prefetch, monkeypatch)
+    pf.session.main_view.render = None
+    assert pf.release_for_resize() == 0
+    assert closed == [] and finishes == [] and pf._uploader is not None
+
+
+def test_release_for_resize_never_raises_and_warns_once(prefetch, monkeypatch):
+    def boom():
+        raise RuntimeError("no context")
+
+    pf, clock, closed, _, warnings = make_resizable(prefetch, monkeypatch, make_current=boom)
+    assert pf.release_for_resize() == 0
+    assert pf.release_for_resize() == 0
+    assert len(warnings) == 1 and "no context" in warnings[0]
+    assert closed == []
+    assert pf._resize_hold_until == pytest.approx(clock.now + prefetch.RESIZE_HOLD_S)
+
+
+def test_release_for_resize_traces_an_event(prefetch, monkeypatch):
+    pf, clock, _, _, _ = make_resizable(prefetch, monkeypatch)
+    events = []
+    tr = types.SimpleNamespace(event=lambda kind, **f: events.append((kind, f)))
+    monkeypatch.setattr(prefetch._trace, "active", tr)
+    pf.release_for_resize("main window")
+    ((kind, f),) = events
+    assert kind == "resize" and f["source"] == "main window"
+    assert f["freed"] == 12 and f["uploader"] is True and "finish_s" in f and "s" in f
