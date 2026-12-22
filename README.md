@@ -18,7 +18,7 @@ this step is needed on every deploy. ChimeraX's own pip cannot build opym from t
 fails with `Cannot import 'hatchling.build'`), so build a wheel of the pinned commit outside ChimeraX and install the wheel:
 
 ```
-git clone https://github.com/bscott711/opym && git -C opym checkout 11a7adb00876bc5344cadcf027fb5302671333d7
+git clone https://github.com/bscott711/opym && git -C opym checkout 4f26b1adf55976d3c089cf2744e5805915a318ff
 uv build --wheel -o dist-opym opym
 chimerax -m pip install --no-deps --no-index --force-reinstall dist-opym/opym-*.whl
 ```
@@ -398,7 +398,7 @@ Known limitation: ChimeraX sessions save NGFF volumes but cannot restore them ye
 ```
 # portable tests (no ChimeraX); zarr-python is only a test-time fixture writer;
 # OPYM is the pinned requirement from pyproject.toml; ome-types is what opym's store writer (golden store test) needs
-OPYM="opym @ git+https://github.com/bscott711/opym@11a7adb00876bc5344cadcf027fb5302671333d7"
+OPYM="opym @ git+https://github.com/bscott711/opym@4f26b1adf55976d3c089cf2744e5805915a318ff"
 uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM" --with 'zarr>=3' pytest tests/portable
 uv run --no-project --with pytest --with numpy --with imagecodecs --with "$OPYM" --with 'zarr<3' --with 'numcodecs<0.16' --with ome-types pytest tests/portable
 
