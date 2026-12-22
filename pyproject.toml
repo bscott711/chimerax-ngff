@@ -16,7 +16,7 @@ requires-python = ">=3.10"
 # ChimeraX-Core 1.7 is the first with Python 3.10 or later (1.7 ships Python 3.11; 1.6.x ships 3.9; opym needs >= 3.10).
 dependencies = [
     "ChimeraX-Core >=1.7",
-    "opym @ git+https://github.com/bscott711/opym@11a7adb00876bc5344cadcf027fb5302671333d7",
+    "opym @ git+https://github.com/bscott711/opym@4f26b1adf55976d3c089cf2744e5805915a318ff",
 ]
 dynamic = ["classifiers"]
 
