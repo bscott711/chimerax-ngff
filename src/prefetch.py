@@ -621,7 +621,7 @@ class Prefetcher:
             images = set()
             for s in self.series:
                 for v in s.maps:
-                    for g in v.data.available_subsamplings.values():
+                    for g in level_grids(v.data).values():
                         if not isinstance(g, NGFFGrid):
                             return self._decode_off("the image is not an OME-Zarr store")
                         images.add(id(g.image))
@@ -1781,7 +1781,7 @@ class Prefetcher:
         if shape is None:
             self._shapes[(c, region)] = shape = block_shape(self.series[c].maps[t], region)
         sub, origin, size, step = shape
-        return v.data.available_subsamplings[sub], origin, size, step
+        return level_grids(v.data)[sub], origin, size, step
 
     def _is_own(self, key):
         """True for the block of a channel's own region at a time point where it is not the block
@@ -2243,15 +2243,24 @@ def with_hint(wanted, hint, capacity):
     return wanted[:1] + [hint] + wanted[1:capacity - 1]
 
 
+def level_grids(data):
+    """The level grids of a volume's data, keyed by subsampling cell: its `available_subsamplings`,
+    or `{(1, 1, 1): data}` for a bare grid (a single-level store is not wrapped in a
+    SubsampledGrid)."""
+    levels = getattr(data, "available_subsamplings", None)
+    return levels if levels is not None else {(1, 1, 1): data}
+
+
 def block_shape(volume, region):
     """(subsampling, origin, size, step) of the block ChimeraX asks for to show `region`.
 
     Mirrors Volume.region_matrix and SubsampledGrid.matrix, so a prefetched block is stored
-    under the key ChimeraX looks up. The same for every time point of a series.
+    under the key ChimeraX looks up. The same for every time point of a series. A bare grid
+    (no `choose_subsampling`) is read by GridData.matrix at full resolution: subsampling (1, 1, 1).
     """
     origin, size, step = volume.step_aligned_region(region)
-    sub, _ = volume.data.choose_subsampling(step)
-    sub = tuple(sub)
+    choose = getattr(volume.data, "choose_subsampling", None)
+    sub = (1, 1, 1) if choose is None else tuple(choose(step)[0])
     return (sub,
             tuple(i // s for i, s in zip(origin, sub, strict=False)),
             tuple((n + s - 1) // s for n, s in zip(size, sub, strict=False)),
@@ -2261,7 +2270,7 @@ def block_shape(volume, region):
 def block_request(volume, region):
     """(level grid, origin, size, step): the data cache key for `region` of this volume."""
     sub, origin, size, step = block_shape(volume, region)
-    return volume.data.available_subsamplings[sub], origin, size, step
+    return level_grids(volume.data)[sub], origin, size, step
 
 
 def _use_fast_stats(volume, prefetcher):
