@@ -916,7 +916,9 @@ def snapshot(session, heavy=False):
 def _store_root(pf):
     """The store path or URL of a prefetcher's images, or None."""
     try:
-        for g in pf.series[0].maps[-1].data.available_subsamplings.values():
+        from .prefetch import level_grids
+
+        for g in level_grids(pf.series[0].maps[-1].data).values():
             return g.image.root
         return pf.series[0].maps[-1].data.path
     except Exception:
@@ -932,7 +934,9 @@ def meta_for(pf):
         root = _store_root(pf)
         if root:
             out["store"] = root
-        grids = list(pf.series[0].maps[-1].data.available_subsamplings.values())
+        from .prefetch import level_grids
+
+        grids = list(level_grids(pf.series[0].maps[-1].data).values())
         out["levels"] = sorted(
             ({"level": g.level, "shape": [int(n) for n in g.size]} for g in grids),
             key=lambda d: d["level"],
