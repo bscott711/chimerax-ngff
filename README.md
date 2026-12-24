@@ -417,7 +417,8 @@ NGFF_SMOKE_FLAT=<2-channel store> NGFF_SMOKE_LAYOUT3=<layout-3 store> \
   chimerax --nogui --exit --script tests/chimerax/smoke.py
 ```
 
-`tests/chimerax/` also has `prefetch_check.py` (no display; `NGFF_PREFETCH_STORE` can be an `s3://` URL), `timing.py`
+`tests/chimerax/` also has `prefetch_check.py` (no display; `NGFF_PREFETCH_STORE` can be an `s3://` URL), `single_level_check.py` (no display; builds its own single-level store, or opens
+`NGFF_SINGLE_STORE`; checks the prefetcher on a store with no pyramid), `timing.py`
 (`NGFF_TIMING_STORE=s3://bucket/key.ome.zarr` times an S3 store, through the cache unless `NGFF_CACHE_DIR=` is empty; its
 `TIMING fullres_read` line reads the whole level-0 volume of channel 0 at the last time point, cold in the process, and
 gives seconds and decoded MB/s), `render.py`,
